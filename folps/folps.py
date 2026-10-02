@@ -2945,17 +2945,39 @@ class BispectrumCalculator:
 
         return (k1AP, k2AP, k3AP,x12AP, x23AP, x31AP,mu1AP, mu2AP, mu3AP,cosphi)
 
-    def Z2(self, ki, kj, xij, mui, muj, f, b1, b2, bs,A=1,Ap=0, bfnld=0., alphai=0., alphaj=0.):
-        r"""Second-order kernel.  *bfnld* is :math:`b_{\phi\delta} f_\mathrm{NL}`, the
-        second-order local-PNG bias, whose kernel is :math:`(\alpha_i + \alpha_j) / 2`."""
+    def Z2(self, ki, kj, xij, mui, muj, f, b1, b2, bs,A=1,Ap=0, bfnld=0., alphai=0., alphaj=0.,
+           bfnl=0.):
+        r"""Second-order kernel, with the two local-PNG bias operators.
+
+        *bfnld* is :math:`b_{\phi\delta} f_\mathrm{NL}`, whose kernel is
+        :math:`(\alpha_i + \alpha_j) / 2`.
+
+        *bfnl* is :math:`b_\phi f_\mathrm{NL}`, which enters here because the linear operator
+        :math:`b_\phi f_\mathrm{NL} \phi` is carried to the Eulerian position by the
+        displacement, :math:`\Psi \cdot \nabla \phi`.  That advection promotes the bare
+        :math:`b_1` of the *shift* terms -- and only those -- to
+        :math:`b_1 + b_\phi f_\mathrm{NL} \alpha`, with :math:`\alpha` taken on the
+        :math:`\nabla\phi` leg, never on the displacement leg.  The rest of ``F2`` describes the
+        matter :math:`\delta^{(2)}`, which the linear bias multiplies with a constant
+        :math:`b_1`; :math:`\phi` has no second-order part of its own.  See eq. (34) of Cabass
+        et al. 2022 (arXiv:2204.01781), terms two and three, which this reproduces.
+
+        Leaving it out is not absorbed by *bfnld*: that kernel is
+        :math:`(\alpha_i + \alpha_j)/2`, this one
+        :math:`x_{ij}(k_i \alpha_i / k_j + k_j \alpha_j / k_i)/2`, and the two agree only at
+        :math:`k_i = k_j`, there still differing by :math:`x_{ij}`.  In the squeezed limit it is
+        suppressed by :math:`k_i / k_j` relative to *bfnld* (the equivalence principle), so it
+        matters least exactly where local :math:`f_\mathrm{NL}` peaks and most at
+        near-equilateral triangles.
+        """
 
         term1 = b2/2 + bs/2 * (xij**2 - 1/3) + bfnld * (alphai + alphaj) / 2
         km=ki*mui + kj*muj
-        term2 = km/2 * (mui/ki * f * (b1 + f * muj**2) +
-                        muj/kj * f * (b1 + f * mui**2))
+        term2 = km/2 * (mui/ki * f * (b1 + bfnl * alphaj + f * muj**2) +
+                        muj/kj * f * (b1 + bfnl * alphai + f * mui**2))
         F2 = 5/7 + xij/2 * (ki/kj + kj/ki) + 2/7 * xij**2
         G2 = 3/7 + xij/2 * (ki/kj + kj/ki) + 4/7 * xij**2
-        term3 = b1 * F2
+        term3 = b1 * F2 + bfnl * xij/2 * (ki/kj * alphai + kj/ki * alphaj)
         mu2 = km**2 / (ki**2 + kj**2 + 2 * ki * kj * xij)
         term4 = f * mu2 * G2
 
@@ -3009,6 +3031,8 @@ class BispectrumCalculator:
             alpha1 = alpha2 = alpha3 = 0.
         # Local-PNG scale-dependent bias, one per leg.
         bfnld = fnl * bphid
+        # b_phi f_NL also enters Z2, through the advection of the b_phi phi operator.
+        bfnl = fnl * bphi
         Z1_1 = b1 + fnl * bphi * alpha1 + f1 * mu1AP**2
         Z1_2 = b1 + fnl * bphi * alpha2 + f2 * mu2AP**2
         Z1_3 = b1 + fnl * bphi * alpha3 + f3 * mu3AP**2
@@ -3018,9 +3042,9 @@ class BispectrumCalculator:
         Z1eft3 = Z1_3 - (c1 * mu3AP**2 + c2 * mu3AP**4) * k3AP**2
 
 
-        B12 = (2 * self.Z2(k1AP, k2AP, x12AP, mu1AP, mu2AP, f, b1, b2, bs, bfnld=bfnld, alphai=alpha1, alphaj=alpha2) * Z1eft1*pkIR1 * Z1eft2*pkIR2)
-        B23 = (2 * self.Z2(k2AP, k3AP, x23AP, mu2AP, mu3AP, f, b1, b2, bs, bfnld=bfnld, alphai=alpha2, alphaj=alpha3) * Z1eft2*pkIR2 * Z1eft3*pkIR3)
-        B31 = (2 * self.Z2(k3AP, k1AP, x31AP, mu3AP, mu1AP, f, b1, b2, bs, bfnld=bfnld, alphai=alpha3, alphaj=alpha1) * Z1eft3*pkIR3 * Z1eft1*pkIR1)
+        B12 = (2 * self.Z2(k1AP, k2AP, x12AP, mu1AP, mu2AP, f, b1, b2, bs, bfnld=bfnld, bfnl=bfnl, alphai=alpha1, alphaj=alpha2) * Z1eft1*pkIR1 * Z1eft2*pkIR2)
+        B23 = (2 * self.Z2(k2AP, k3AP, x23AP, mu2AP, mu3AP, f, b1, b2, bs, bfnld=bfnld, bfnl=bfnl, alphai=alpha2, alphaj=alpha3) * Z1eft2*pkIR2 * Z1eft3*pkIR3)
+        B31 = (2 * self.Z2(k3AP, k1AP, x31AP, mu3AP, mu1AP, f, b1, b2, bs, bfnld=bfnld, bfnl=bfnl, alphai=alpha3, alphaj=alpha1) * Z1eft3*pkIR3 * Z1eft1*pkIR1)
         # Primordial bispectrum: B_m = M1 M2 M3 B_phi with B_phi the local template, propagated
         # through the three linear kernels.  Written with the alpha ratios so that it reuses the
         # IR-resummed spectra rather than a second set of interpolations.  alpha itself is the
@@ -3099,7 +3123,8 @@ class BispectrumCalculator:
 
     def Z2_monomials(self, ki, kj, xij, mui, muj, f, alphai=None, alphaj=None):
         """:meth:`Z2` as a :class:`BiasPolynomial`; linear in ``b1``, ``b2`` and ``bs``, and in
-        ``bphid`` times ``fnl`` when the local-PNG transfers *alphai*, *alphaj* are given."""
+        ``bphid`` times ``fnl`` and ``bphi`` times ``fnl`` when the local-PNG transfers
+        *alphai*, *alphaj* are given."""
         km = ki * mui + kj * muj
         F2 = 5/7 + xij/2 * (ki/kj + kj/ki) + 2/7 * xij**2
         G2 = 3/7 + xij/2 * (ki/kj + kj/ki) + 4/7 * xij**2
@@ -3113,8 +3138,14 @@ class BispectrumCalculator:
               + BiasPolynomial.variable('b1', term2_b1 + F2)
               + BiasPolynomial.constant(term2_constant + f * mu2 * G2))
         if alphai is not None:
+            # The advection of b_phi phi promotes the b1 of the shift terms only: the F2 shift
+            # xij/2 (ki/kj + kj/ki), and the mui/ki bracket of term2 with alpha on the other
+            # leg.  Same kernels as :meth:`Z2`; see there for the derivation.
+            shift = xij / 2 * (ki / kj * alphai + kj / ki * alphaj)
+            term2_bfnl = km / 2 * f * (mui / ki * alphaj + muj / kj * alphai)
             Z2 = Z2 + (BiasPolynomial.variable('fnl')
-                       * BiasPolynomial.variable('bphid', (alphai + alphaj) / 2))
+                       * (BiasPolynomial.variable('bphid', (alphai + alphaj) / 2)
+                          + BiasPolynomial.variable('bphi', shift + term2_bfnl)))
         return Z2
 
     def bispectrum_monomials(self, k1, k2, x12, mu1, phi, f, sigma2v, Sigma2, deltaSigma2,
@@ -4118,20 +4149,31 @@ class BispectrumCalculator_fk:
     #     return term1 + term2 + term3 + term4
 
     def Z2(self, ki, kj, xij, mui, muj, f0, fi, fj, b1, b2, bs, calA=1., calAp=0.,
-           bfnld=0., alphai=0., alphaj=0.):
-        r"""Second-order kernel.  *bfnld* is :math:`b_{\phi\delta} f_\mathrm{NL}`, the
-        second-order local-PNG bias, whose kernel is :math:`(\alpha_i + \alpha_j) / 2`."""
+           bfnld=0., alphai=0., alphaj=0., bfnl=0.):
+        r"""Second-order kernel, with the two local-PNG bias operators.
+
+        *bfnld* is :math:`b_{\phi\delta} f_\mathrm{NL}`, whose kernel is
+        :math:`(\alpha_i + \alpha_j) / 2`; *bfnl* is :math:`b_\phi f_\mathrm{NL}`, entering
+        through the advection :math:`\Psi \cdot \nabla \phi` of the linear
+        :math:`b_\phi f_\mathrm{NL} \phi` operator.  See
+        :meth:`BispectrumCalculator.Z2` for why only the shift terms are promoted, and why the
+        omission is not absorbed by *bfnld*.
+
+        The shift term of ``F2`` carries no ``calA`` here either, so the promotion is the same
+        as in the ``f``-independent kernel.
+        """
 
         term1 = b2 / 2. + bs / 2. * (xij**2 - 1. / 3.) + bfnld * (alphai + alphaj) / 2.
         km = ki * mui + kj * muj
         fij = (fi + fj) / 2.0  # This should be f(|ki+kj|)
-        term2 = km / 2. * fij * (mui / ki * (b1 + fj * muj**2) + muj / kj * (b1 + fi * mui**2))
+        term2 = km / 2. * fij * (mui / ki * (b1 + bfnl * alphaj + fj * muj**2)
+                                 + muj / kj * (b1 + bfnl * alphai + fi * mui**2))
         F2 = 1. / 2. + 3. * calA / 14. + xij / 2. * (ki / kj + kj / ki) + (1. / 2. - 3. * calA / 14.) * xij**2
         G2 = (3. * calA * (fi + fj) + 3. * calAp) / (14. * f0) + xij / 2. * (fi / f0 * ki / kj + fj / f0 * kj / ki) + ((fi + fj) / (2. * f0) - (3. * calA * (fi + fj) + 3. * calAp) / (14. * f0)) * xij**2
-        term3 = b1 * F2
+        term3 = b1 * F2 + bfnl * xij / 2. * (ki / kj * alphai + kj / ki * alphaj)
         mu2 = km**2 / (ki**2 + kj**2 + 2. * ki * kj * xij)
         term4 = fij * mu2 * G2
-    
+
         return term1 + term2 + term3 + term4
 
 
@@ -4202,6 +4244,8 @@ class BispectrumCalculator_fk:
             alpha1 = alpha2 = alpha3 = 0.
         # Local-PNG scale-dependent bias, one per leg.
         bfnld = fnl * bphid
+        # b_phi f_NL also enters Z2, through the advection of the b_phi phi operator.
+        bfnl = fnl * bphi
         Z1_1 = b1 + fnl * bphi * alpha1 + f1 * mu1AP**2
         Z1_2 = b1 + fnl * bphi * alpha2 + f2 * mu2AP**2
         Z1_3 = b1 + fnl * bphi * alpha3 + f3 * mu3AP**2
@@ -4211,9 +4255,9 @@ class BispectrumCalculator_fk:
         Z1eft3 = Z1_3 - (c1 * mu3AP**2 + c2 * mu3AP**4) * k3AP**2
 
 
-        B12 = (2 * self.Z2(k1AP, k2AP, x12AP, mu1AP, mu2AP, f, f1, f2, b1, b2, bs,calA,calAp, bfnld=bfnld, alphai=alpha1, alphaj=alpha2) * Z1eft1*pkIR1 * Z1eft2*pkIR2)
-        B23 = (2 * self.Z2(k2AP, k3AP, x23AP, mu2AP, mu3AP, f, f2, f3, b1, b2, bs,calA,calAp, bfnld=bfnld, alphai=alpha2, alphaj=alpha3) * Z1eft2*pkIR2 * Z1eft3*pkIR3)
-        B31 = (2 * self.Z2(k3AP, k1AP, x31AP, mu3AP, mu1AP, f, f3, f1, b1, b2, bs,calA,calAp, bfnld=bfnld, alphai=alpha3, alphaj=alpha1) * Z1eft3*pkIR3 * Z1eft1*pkIR1)
+        B12 = (2 * self.Z2(k1AP, k2AP, x12AP, mu1AP, mu2AP, f, f1, f2, b1, b2, bs,calA,calAp, bfnld=bfnld, bfnl=bfnl, alphai=alpha1, alphaj=alpha2) * Z1eft1*pkIR1 * Z1eft2*pkIR2)
+        B23 = (2 * self.Z2(k2AP, k3AP, x23AP, mu2AP, mu3AP, f, f2, f3, b1, b2, bs,calA,calAp, bfnld=bfnld, bfnl=bfnl, alphai=alpha2, alphaj=alpha3) * Z1eft2*pkIR2 * Z1eft3*pkIR3)
+        B31 = (2 * self.Z2(k3AP, k1AP, x31AP, mu3AP, mu1AP, f, f3, f1, b1, b2, bs,calA,calAp, bfnld=bfnld, bfnl=bfnl, alphai=alpha3, alphaj=alpha1) * Z1eft3*pkIR3 * Z1eft1*pkIR1)
         # Primordial bispectrum; see :meth:`BispectrumCalculator.bispectrum`.
         Bprim = 0.
         if png:
