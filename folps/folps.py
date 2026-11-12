@@ -6,6 +6,8 @@
 # ============================================================================================ #
 
 import os
+from typing import NamedTuple
+
 import scipy
 from scipy import special
 from scipy import integrate
@@ -25,6 +27,30 @@ except ImportError:
 
 # Global variable to store the preferred backend (default: 'numpy')
 PREFERRED_BACKEND = os.environ.get("FOLPS_BACKEND", "numpy")  #options:"numpy" & "jax"
+
+
+class _PowerSpectrumBias(NamedTuple):
+    b1: object
+    b2: object
+    bs2: object
+    b3nl: object
+
+
+class _PowerSpectrumNuisance(NamedTuple):
+    alpha0: object
+    alpha2: object
+    alpha4: object
+    ctilde: object
+    alphashot0: object
+    alphashot2: object
+    PshotP: object
+    X_FoG_p: object
+
+
+class _PowerSpectrumParameters(NamedTuple):
+    bias: _PowerSpectrumBias
+    nuisance: _PowerSpectrumNuisance
+    png: tuple = (0., 0.)  # local PNG (fnl, bphi); zero reproduces the Gaussian model exactly
 
 class BackendManager:
     def __init__(self, preferred_backend='numpy'):
@@ -1538,9 +1564,55 @@ class RSDMultipolesPowerSpectrumCalculator:
         else:
             raise ValueError("Invalid bias scheme. Choose from 'folps', 'pat', 'mcdonald', 'assassi', 'classpt', 'desi', 'priordocument', 'dr2', or 'priordoc' (case-insensitive).")
 
-        # Always returned in the long, PNG-carrying convention, whatever the input length was.
+        # Returned in the caller's layout: main's 12 values without PNG -- what callers that check the length
+        # (desilike's FOLPSD emulator) expect -- and the 14-value form when (fnl, bphi) were given.
+        png = list(png) if len(pars) == 14 else []
         return [b1, b2, bs2, b3nl, alpha0, alpha2, alpha4, ctilde, alphashot0, alphashot2, PshotP,
-                png[0], png[1], X_FoG_p]
+                *png, X_FoG_p]
+
+    def _split_power_pars(self, pars):
+        """Parse ``[b1, b2, bs2, b3nl, alpha0, alpha2, alpha4, ctilde, alphashot0, alphashot2, PshotP, (fnl, bphi,) X_FoG_p]``,
+        12 values, or 14 with the local-PNG pair."""
+        if len(pars) not in (12, 14):
+            raise ValueError(
+                "power-spectrum parameters must contain 12 values "
+                "(b1, b2, bs2, b3nl, alpha0, alpha2, alpha4, ctilde, "
+                f"alphashot0, alphashot2, PshotP, X_FoG_p), or 14 with (fnl, bphi) before X_FoG_p; got {len(pars)}."
+            )
+        core, png, X_FoG_p = split_png_pars(pars, 11, 2)
+        (b1, b2, bs2, b3nl, alpha0, alpha2, alpha4, ctilde,
+         alphashot0, alphashot2, PshotP) = core
+        return _PowerSpectrumParameters(
+            bias=_PowerSpectrumBias(b1, b2, bs2, b3nl),
+            nuisance=_PowerSpectrumNuisance(
+                alpha0, alpha2, alpha4, ctilde,
+                alphashot0, alphashot2, PshotP, X_FoG_p,
+            ),
+            png=tuple(png),
+        )
+
+    def _split_cross_nuisance(self, cross_nuisance):
+        if len(cross_nuisance) == 8:
+            return _PowerSpectrumNuisance(*cross_nuisance)
+        if len(cross_nuisance) in (12, 14):
+            return self._split_power_pars(cross_nuisance).nuisance
+        raise ValueError(
+            "cross_nuisance must contain either 8 pair-level values "
+            "(alpha0, alpha2, alpha4, ctilde, alphashot0, alphashot2, PshotP, X_FoG_p) "
+            "or a 12- (14- with PNG) value FOLPS parameter array whose nuisance values are used."
+        )
+
+    def _resolve_pair_parameters(self, pars, pars_b=None, cross_nuisance=None):
+        params_a = self._split_power_pars(pars)
+        params_b = params_a if pars_b is None else self._split_power_pars(pars_b)
+        if pars_b is not None and cross_nuisance is None:
+            raise ValueError(
+                "cross_nuisance must be supplied when pars_b is supplied; "
+                "pair-level EFT and stochastic parameters must be specified explicitly "
+                "for a cross-spectrum."
+            )
+        nuisance = params_a.nuisance if cross_nuisance is None else self._split_cross_nuisance(cross_nuisance)
+        return params_a, params_b, nuisance, pars_b is not None
 
 
     def interp_table(self, k, table, A_full_status):
@@ -1595,30 +1667,74 @@ class RSDMultipolesPowerSpectrumCalculator:
         F = qpar / qper
         return (muobs / F) * (1 + muobs**2 * (1 / F**2 - 1))**-0.5
 
-    def get_eft_pkmu(self, kev, mu, pars, table, damping='lor', damping_method=None, use_GTNS=None):
-        """Calculate the EFT galaxy power spectrum in redshift space.
+    def _validate_cross_spectrum_model(self, pars_b):
+        if pars_b is not None and self.model not in ("EFT", "FOLPSD"):
+            raise ValueError(
+                "Cross power spectra support model='EFT' or model='FOLPSD' "
+                "when pars_b/cross_nuisance are supplied; auto spectra keep "
+                "the existing damping behavior."
+            )
 
-        damping_method: which terms the FoG damping kernel multiplies (the tree-level Kaiser
-        term itself is handled in get_rsd_pkmu; here it only controls the ctr/sn factors and,
-        through use_GTNS=None, the GTNS default). 'tree+loop' damps the tree-level Kaiser term
-        and the loop bracket only; 'tree+loop+ctr' (default; None is an alias) additionally the
-        counterterms; 'tree+loop+ctr+sn' (alias 'all') additionally the shot noise.
-        Legacy 'tree'/'tree-gtns' are deprecated and raise (use 'tree+loop+ctr').
+    def _validate_cross_damping_mode(self, pars_b, cross_damping_mode):
+        if pars_b is None:
+            return
+        accepted = ("single", "geometric")
+        if cross_damping_mode not in accepted:
+            raise ValueError(
+                "cross_damping_mode must be one of "
+                f"{accepted}; got {cross_damping_mode!r}."
+            )
 
-        use_GTNS: whether to keep GTNS = -(k mu f0)^2 sigma2w * P_Kaiser, the perturbative FoG
-        suppression of the tree-level spectrum, inside the damped loop bracket.
-        None (default) follows damping_method: kept for 'loop+ctr', dropped for every
-        'tree+...' method, since damping the tree level resums GTNS non-perturbatively and
-        keeping both would double count at O(lambda^2). True / False override that. In
-        particular damping_method='tree+loop+ctr' with use_GTNS=True is the (double-counting)
-        convention used by comet's VDG_infty, which multiplies the full PT spectrum -- its own
-        perturbative sigma_v^2 terms included -- by W_infty.
-        The TNS model handles the FoG term itself and never adds GTNS, whatever use_GTNS says.
-        """
+    def _validate_cross_damping_name(self, damping):
+        accepted = ("exp", "lor", "vdg")
+        if damping not in accepted:
+            raise ValueError(
+                "cross-spectrum damping must be one of "
+                f"{accepted} or None; got {damping!r}."
+            )
+
+    def _get_cross_damping(
+        self, kev, mu, f0, sigma2w, damping,
+        params_a, params_b, cross_nuisance, cross_damping_mode,
+    ):
+        self._validate_cross_damping_mode(params_b, cross_damping_mode)
+        if damping is None:
+            return 1
+        self._validate_cross_damping_name(damping)
+
+        kmu = kev * mu
+        if cross_damping_mode == "single":
+            X = cross_nuisance.X_FoG_p
+            return fog_damping(
+                (kmu, X), (kmu, X),
+                f=f0, sigma2v=sigma2w, damping=damping,
+            )
+
+        X_a = params_a.nuisance.X_FoG_p
+        X_b = params_b.nuisance.X_FoG_p
+        W_a = fog_damping(
+            (kmu, X_a), (kmu, X_a),
+            f=f0, sigma2v=sigma2w, damping=damping,
+        )
+        W_b = fog_damping(
+            (kmu, X_b), (kmu, X_b),
+            f=f0, sigma2v=sigma2w, damping=damping,
+        )
+        return np.sqrt(W_a * W_b)
+
+
+    def _get_eft_pkmu_pair(
+            self, kev, mu, params_a, params_b, nuisance, table, damping='lor',
+            damping_method=None, use_GTNS=None, cross_damping_mode="single", is_cross=False):
+        """Shared pair-level one-loop contraction used by auto and cross spectra."""
         damping_method = _normalize_damping_method(damping_method)
         _resolve_use_gtns(use_GTNS, damping_method)  # validate early, even if the model overrides below
-        core, (fnl, bphi), X_FoG_p = split_png_pars(pars, 11, 2)
-        (b1, b2, bs2, b3nl, alpha0, alpha2, alpha4, ctilde, alphashot0, alphashot2, PshotP) = core
+        bias_a = params_a.bias
+        bias_b = params_b.bias
+        (b1_a, b2_a, bs2_a, b3nl_a) = bias_a
+        (b1_b, b2_b, bs2_b, b3nl_b) = bias_b
+        (alpha0, alpha2, alpha4, ctilde,
+         alphashot0, alphashot2, PshotP, X_FoG_p) = nuisance
 
         if A_full_status:
             (pkl, Fkoverf0, Ploop_dd, Ploop_dt, Ploop_tt, Pb1b2, Pb1bs2, Pb22, Pb2bs2,
@@ -1641,69 +1757,89 @@ class RSDMultipolesPowerSpectrumCalculator:
         # alpha(k).  It replaces b1 in the terms that are first order in the linear bias -- the
         # tree-level Kaiser spectrum and what multiplies it -- and *not* in the 1-loop bracket,
         # whose b1 sits inside convolution integrals that alpha(k) cannot be pulled out of.
-        b1eff = b1 + fnl * bphi * alphak2 / kev**2
+        # Per tracer, each with its own (fnl, bphi).
+        b1eff_a = b1_a + params_a.png[0] * params_a.png[1] * alphak2 / kev**2
+        b1eff_b = b1_b + params_b.png[0] * params_b.png[1] * alphak2 / kev**2
 
-        def PddXloop(b1, b2, bs2, b3nl):
-            return (b1**2 * Ploop_dd + 2 * b1 * b2 * Pb1b2 + 2 * b1 * bs2 * Pb1bs2 + b2**2 * Pb22
-                    + 2 * b2 * bs2 * Pb2bs2 + bs2**2 * Pb2s2 + 2 * b1 * b3nl * sigma23pkl)
+        def PddXloop_cross():
+            return (
+                b1_a * b1_b * Ploop_dd
+                + (b1_a * b2_b + b2_a * b1_b) * Pb1b2
+                + (b1_a * bs2_b + bs2_a * b1_b) * Pb1bs2
+                + b2_a * b2_b * Pb22
+                + (b2_a * bs2_b + bs2_a * b2_b) * Pb2bs2
+                + bs2_a * bs2_b * Pb2s2
+                + (b1_a * b3nl_b + b3nl_a * b1_b) * sigma23pkl
+            )
 
         def PdtXloop(b1, b2, bs2, b3nl):
             return b1 * Ploop_dt + b2 * Pb2t + bs2 * Pbs2t + b3nl * Fkoverf0 * sigma23pkl
 
-        def PttXloop(b1, b2, bs2, b3nl):
+        def PttXloop():
             return Ploop_tt
 
-        def Af(mu, f0):
-            return (f0 * mu**2 * I1udd_1 + f0**2 * (mu**2 * I2uud_1 + mu**4 * I2uud_2)
-                    + f0**3 * (mu**4 * I3uuu_2 + mu**6 * I3uuu_3))
+        def ATNS_cross(mu):
+            return (
+                b1_a * b1_b * f0 * mu**2 * I1udd_1
+                + 0.5 * (b1_a + b1_b) * f0**2 * (mu**2 * I2uud_1 + mu**4 * I2uud_2)
+                + f0**3 * (mu**4 * I3uuu_2 + mu**6 * I3uuu_3)
+            )
 
-        def Af_b2(mu, f0):
-            return (f0*mu**2 * I1udd_1_b2 +  f0**2 * (mu**2 * I2uud_1_b2 +  mu**4 * I2uud_2_b2) )
+        def ATNS_b2_bs2_cross(mu):
+            return (
+                0.25 * (b2_a * b1_b + b1_a * b2_b) * f0 * mu**2 * I1udd_1_b2
+                + 0.25 * (b2_a + b2_b) * f0**2 * (mu**2 * I2uud_1_b2 + mu**4 * I2uud_2_b2)
+                + 0.25 * (bs2_a * b1_b + b1_a * bs2_b) * f0 * mu**2 * I1udd_1_bs2
+                + 0.25 * (bs2_a + bs2_b) * f0**2 * (mu**2 * I2uud_1_bs2 + mu**4 * I2uud_2_bs2)
+            )
 
-        def Af_bs2(mu, f0):
-            return (f0*mu**2 * I1udd_1_bs2 +  f0**2 * (mu**2 * I2uud_1_bs2 +  mu**4 * I2uud_2_bs2) )
+        def DRSD_cross(mu):
+            D2 = mu**2 * I2uudd_1D + mu**4 * I2uudd_2D
+            D3 = mu**2 * I3uuud_1B + mu**4 * I3uuud_2D + mu**6 * I3uuud_3D
+            D4 = (
+                mu**2 * I4uuuu_1B
+                + mu**4 * I4uuuu_2D
+                + mu**6 * I4uuuu_3D
+                + mu**8 * I4uuuu_4D
+            )
+            return b1_a * b1_b * f0**2 * D2 + 0.5 * (b1_a + b1_b) * f0**3 * D3 + f0**4 * D4
 
-        def Df(mu, f0):
-            return (f0**2 * (mu**2 * I2uudd_1D + mu**4 * I2uudd_2D)
-                    + f0**3 * (mu**2 * I3uuud_1B + mu**4 * I3uuud_2D + mu**6 * I3uuud_3D)
-                    + f0**4 * (mu**2 * I4uuuu_1B + mu**4 * I4uuuu_2D + mu**6 * I4uuuu_3D + mu**8 * I4uuuu_4D))
-
-        def ATNS(mu, b1):
-            return b1**3 * Af(mu, f0 / b1)
-
-        def ATNS_b2_bs2(mu, b1, b2, bs2):
-            return b1**3 * Af_b2(mu, f0/b1) * b2/(2*b1) +  b1**3 * Af_bs2(mu, f0/b1) * bs2/(2*b1)
-
-        def DRSD(mu, b1):
-            return b1**4 * Df(mu, f0 / b1)
-
-        def GTNS(mu, b1):
+        def GTNS_cross(mu):
             # _use_gtns is bound below, after the model dispatch may have overridden damping_method;
-            # this closure only runs from PloopSPTs, which is called after that point.
+            # this closure only runs from PloopSPTs_cross, which is called after that point.
             if use_TNS_model_status or not _use_gtns:
                 return 0
             else:
-                return -((kev * mu * f0)**2 * sigma2w * (b1eff**2 * pkl + 2 * b1eff * f0 * mu**2 * Pdt_L + f0**2 * mu**4 * Ptt_L))
+                return -(
+                    (kev * mu * f0)**2
+                    * sigma2w
+                    * (
+                        b1eff_a * b1eff_b * pkl
+                        + (b1eff_a + b1eff_b) * f0 * mu**2 * Pdt_L
+                        + f0**2 * mu**4 * Ptt_L
+                    )
+                )
 
-        def PloopSPTs(mu, b1, b2, bs2, b3nl):
+        def PloopSPTs_cross(mu):
+            Pdt_a = PdtXloop(b1_a, b2_a, bs2_a, b3nl_a)
+            Pdt_b = PdtXloop(b1_b, b2_b, bs2_b, b3nl_b)
+            loop = (
+                PddXloop_cross()
+                + f0 * mu**2 * (Pdt_a + Pdt_b)
+                + mu**4 * f0**2 * PttXloop()
+                + ATNS_cross(mu)
+                + DRSD_cross(mu)
+                + GTNS_cross(mu)
+            )
             if A_full_status:
-                return (
-                        PddXloop(b1, b2, bs2, b3nl) + 2*f0*mu**2 * PdtXloop(b1, b2, bs2, b3nl)
-                        + mu**4 * f0**2 * PttXloop(b1, b2, bs2, b3nl) + ATNS(mu, b1) + DRSD(mu, b1)
-                        + GTNS(mu, b1) + ATNS_b2_bs2(mu, b1, b2, bs2)
-                )
-            else:
-                return (
-                    PddXloop(b1, b2, bs2, b3nl) + 2*f0*mu**2 * PdtXloop(b1, b2, bs2, b3nl)
-                    + mu**4 * f0**2 * PttXloop(b1, b2, bs2, b3nl) + ATNS(mu, b1) + DRSD(mu, b1)
-                    + GTNS(mu, b1)
-                )
+                loop = loop + ATNS_b2_bs2_cross(mu)
+            return loop
 
-        def PKaiserLs(mu, b1):
-            return (b1eff + mu**2 * fk)**2 * pkl
+        def PKaiserLs_cross(mu):
+            return (b1eff_a + mu**2 * fk) * (b1eff_b + mu**2 * fk) * pkl
 
-        def PctNLOs(mu, b1, ctilde):
-            return ctilde * (mu * kev * f0)**4 * sigma2w**2 * PKaiserLs(mu, b1)
+        def PctNLOs(mu, ctilde):
+            return ctilde * (mu * kev * f0)**4 * sigma2w**2 * PKaiserLs_cross(mu)
 
         def Pcts(mu, alpha0, alpha2, alpha4):
             return (alpha0 + alpha2 * mu**2 + alpha4 * mu**4) * kev**2 * pkl
@@ -1732,20 +1868,59 @@ class RSDMultipolesPowerSpectrumCalculator:
             if damping is None:
                 print("[FOLPS] For FOLPSD you must specify a damping ('exp', 'lor', 'vdg'). Default: 'lor'.")
                 damping = 'lor'
+
         # Resolved here, not at the top: the model dispatch above may have overridden damping_method.
         _use_gtns = _resolve_use_gtns(use_GTNS, damping_method)
-        W = fog_damping((kev * mu, X_FoG_p), (kev * mu, X_FoG_p), f=f0, sigma2v=sigma2w, damping=damping)
+        if is_cross:
+            W = self._get_cross_damping(kev, mu, f0, sigma2w, damping, params_a, params_b, cross_nuisance=nuisance, cross_damping_mode=cross_damping_mode)
+        else:
+            W = fog_damping((kev * mu, X_FoG_p), (kev * mu, X_FoG_p), f=f0, sigma2v=sigma2w, damping=damping)
         # Which terms the kernel multiplies: loop bracket always; ctr/sn if named in damping_method.
         W_ctr = 1. if 'ctr' not in damping_method else W
         W_sn = 1. if 'sn' not in damping_method else W
 
-        PK = W * PloopSPTs(mu, b1, b2, bs2, b3nl) + W_sn * Pshot(mu, alphashot0, alphashot2, PshotP)
+        PK = W * PloopSPTs_cross(mu) + W_sn * Pshot(mu, alphashot0, alphashot2, PshotP)
 
-        return PK + W_ctr * (Pcts(mu, alpha0, alpha2, alpha4) + PctNLOs(mu, b1, ctilde))
+        return PK + W_ctr * (Pcts(mu, alpha0, alpha2, alpha4) + PctNLOs(mu, ctilde))
 
-    def get_rsd_pkmu(self, k, mu, pars, table, table_now, IR_resummation=True, damping='lor',
-                     damping_method=None, use_GTNS=None):
+    def get_eft_pkmu(
+            self, kev, mu, pars, table, damping='lor', damping_method=None, use_GTNS=None, *, pars_b=None,
+            cross_nuisance=None, cross_damping_mode="single"):
+        """Calculate the EFT/FolpsD power-spectrum in redshift space.
+
+        damping_method: which terms the FoG damping kernel multiplies (the tree-level Kaiser
+        term itself is handled in get_rsd_pkmu; here it only controls the ctr/sn factors and,
+        through use_GTNS=None, the GTNS default). 'tree+loop' damps the tree-level Kaiser term
+        and the loop bracket only; 'tree+loop+ctr' (default; None is an alias) additionally the
+        counterterms; 'tree+loop+ctr+sn' (alias 'all') additionally the shot noise.
+        Legacy 'tree'/'tree-gtns' are deprecated and raise (use 'tree+loop+ctr').
+
+        use_GTNS: whether to keep GTNS = -(k mu f0)^2 sigma2w * P_Kaiser, the perturbative FoG
+        suppression of the tree-level spectrum, inside the damped loop bracket.
+        None (default) follows damping_method: kept for 'loop+ctr', dropped for every
+        'tree+...' method, since damping the tree level resums GTNS non-perturbatively and
+        keeping both would double count at O(lambda^2). True / False override that. In
+        particular damping_method='tree+loop+ctr' with use_GTNS=True is the (double-counting)
+        convention used by comet's VDG_infty, which multiplies the full PT spectrum -- its own
+        perturbative sigma_v^2 terms included -- by W_infty.
+        The TNS model handles the FoG term itself and never adds GTNS, whatever use_GTNS says.
+        """
+        self._validate_cross_spectrum_model(pars_b)
+        self._validate_cross_damping_mode(pars_b, cross_damping_mode)
+        params_a, params_b, nuisance, is_cross = self._resolve_pair_parameters(pars, pars_b, cross_nuisance)
+        return self._get_eft_pkmu_pair(
+            kev, mu, params_a, params_b, nuisance, table, damping, damping_method=damping_method, use_GTNS=use_GTNS,
+            cross_damping_mode=cross_damping_mode, is_cross=is_cross,
+        )
+
+    def get_rsd_pkmu(
+            self, k, mu, pars, table, table_now, IR_resummation=True, damping='lor',
+            damping_method=None, use_GTNS=None, *, pars_b=None, cross_nuisance=None, cross_damping_mode="single", bA=None):
         """Return redshift space P(k, mu) given input tables.
+
+        bA: optional anisotropic linear bias of each tracer, (bA_a, bA_b) (a single value for both): the tree-level kernel of tracer X
+        becomes b1_X + f(k) mu^2 + bA_X (mu^2 - 1/3), the linear form of a selection-dependent (e.g. intrinsic-alignment) anisotropic
+        bias. It enters the (IR-resummed) tree-level Kaiser term only, not the loops. None (default) leaves P(k, mu) unchanged.
 
         damping_method: which terms the FoG damping kernel multiplies. 'tree+loop' damps
         the tree-level Kaiser term and the loop bracket only; 'tree+loop+ctr' (default;
@@ -1762,10 +1937,16 @@ class RSDMultipolesPowerSpectrumCalculator:
         if self.model == "EFT":
             # EFT ignores FoG damping entirely (see get_eft_pkmu): tree-level Kaiser undamped, GTNS kept.
             damping_method = 'loop+ctr'
+        self._validate_cross_spectrum_model(pars_b)
+        self._validate_cross_damping_mode(pars_b, cross_damping_mode)
         table = self.interp_table(k, table, A_full_status)
         table_now = self.interp_table(k, table_now, A_full_status)
-        (fnl, bphi) = split_png_pars(pars, 11, 2)[1]
-        b1 = pars[0] + fnl * bphi * table_alphak2(table) / k**2
+        params_a, params_b, nuisance, is_cross = self._resolve_pair_parameters(pars, pars_b, cross_nuisance)
+        bias_a, bias_b = params_a.bias, params_b.bias
+        # Local PNG: b1 + b_phi f_NL alpha(k) for each tracer, in the tree-level Kaiser term.
+        alpha = table_alphak2(table) / k**2
+        b1_a = bias_a.b1 + params_a.png[0] * params_a.png[1] * alpha
+        b1_b = bias_b.b1 + params_b.png[0] * params_b.png[1] * alpha
         f0 = table[-1]
         fk = table[1] * f0
         pkl, pkl_now = table[0], table_now[0]
@@ -1776,22 +1957,42 @@ class RSDMultipolesPowerSpectrumCalculator:
             # wiggle table's sigma2w (table trailing entries are [..., sigma2w, f0]).
             if damping not in ('exp', 'lor', 'vdg'):
                 raise ValueError(f"damping_method={damping_method!r} requires damping 'exp', 'lor' or 'vdg', got {damping!r}")
-            X_FoG_p = pars[-1]
             sigma2w = table[-2]
-            W_tree = fog_damping((k * mu, X_FoG_p), (k * mu, X_FoG_p), f=f0, sigma2v=sigma2w, damping=damping)
+            if is_cross:
+                W_tree = self._get_cross_damping(k, mu, f0, sigma2w, damping=damping, params_a=params_a, params_b=params_b, cross_nuisance=nuisance, cross_damping_mode=cross_damping_mode)
+            else:
+                X_FoG_p = nuisance.X_FoG_p
+                W_tree = fog_damping((k * mu, X_FoG_p), (k * mu, X_FoG_p), f=f0, sigma2v=sigma2w, damping=damping)
         # Sigma² tot for IR-resummations, see eq.~ 3.59 at arXiv:2208.02791
         if IR_resummation:
             sigma2t = (1 + f0*mu**2 * (2 + f0))*sigma2 + (f0*mu)**2 * (mu**2 - 1) * delta_sigma2
         else:
             sigma2t = 0
-        pkmu = (W_tree * (b1 + fk * mu**2)**2 * (pkl_now + np.exp(-k**2 * sigma2t)*(pkl - pkl_now)*(1 + k**2 * sigma2t))
-                 + np.exp(-k**2 * sigma2t) * self.get_eft_pkmu(k, mu, pars, table, damping, damping_method=damping_method, use_GTNS=use_GTNS)
-                 + (1 - np.exp(-k**2 * sigma2t)) * self.get_eft_pkmu(k, mu, pars, table_now, damping, damping_method=damping_method, use_GTNS=use_GTNS))
+        exp_ir = np.exp(-k**2 * sigma2t)
+        if bA is None:
+            PKaiserLs = (b1_a + fk * mu**2) * (b1_b + fk * mu**2)
+        else:
+            bA_a, bA_b = bA if isinstance(bA, (tuple, list)) else (bA, bA)
+            PKaiserLs = (b1_a + fk * mu**2 + bA_a * (mu**2 - 1. / 3.)) * (b1_b + fk * mu**2 + bA_b * (mu**2 - 1. / 3.))
+        pkmu = (W_tree * PKaiserLs * (pkl_now + exp_ir * (pkl - pkl_now) * (1 + k**2 * sigma2t))
+                 + exp_ir * self.get_eft_pkmu(
+                    k, mu, pars, table, damping=damping,
+                    damping_method=damping_method, use_GTNS=use_GTNS,
+                    pars_b=pars_b, cross_nuisance=cross_nuisance,
+                    cross_damping_mode=cross_damping_mode,
+                )
+                 + (1 - exp_ir) *self.get_eft_pkmu(
+                    k, mu, pars, table_now, damping=damping,
+                    damping_method=damping_method, use_GTNS=use_GTNS,
+                    pars_b=pars_b, cross_nuisance=cross_nuisance,
+                    cross_damping_mode=cross_damping_mode,
+                ))
         return pkmu
 
     def get_rsd_pkell(self, kobs, qpar, qper, pars, table, table_now,
-                      bias_scheme="folps", damping='lor', nmu=6, ells=(0, 2, 4), IR_resummation=True,
-                      damping_method=None, use_GTNS=None):
+                      bias_scheme="folps", damping='lor', nmu=6, ells=(0, 2, 4), IR_resummation=True, damping_method=None, use_GTNS=None,
+                      *, pars_b=None, cross_nuisance=None, bias_scheme_b=None,
+                      cross_damping_mode="single"):
         """
         Computes the redshift-space power spectrum multipoles P_ell(k).
 
@@ -1808,16 +2009,26 @@ class RSDMultipolesPowerSpectrumCalculator:
             IR_resummation (bool): Whether to apply IR resummation.
             damping_method (str): Which terms the FoG kernel multiplies; see :meth:`get_rsd_pkmu`.
             use_GTNS (bool): Whether to keep the perturbative GTNS term; see :meth:`get_eft_pkmu`.
+            pars_b (list, optional): Nuisance parameters for tracer B. If omitted, auto mode is used.
+            cross_nuisance (list, optional): Pair-level EFT/stochastic parameters.
+            bias_scheme_b (str, optional): Bias scheme for tracer B. Defaults to bias_scheme.
+            cross_damping_mode (str, optional): Cross FolpsD damping mode,
+                either "single" (default) or "geometric"; ignored in auto mode.
 
         Returns:
             array: Power spectrum multipoles for each ell.
         """
         pars = self.set_bias_scheme(pars, bias_scheme=bias_scheme)
+        if pars_b is not None:
+            pars_b = self.set_bias_scheme(pars_b, bias_scheme=bias_scheme if bias_scheme_b is None else bias_scheme_b)
         muobs, wmu = weights_leggauss(nmu, sym=True)
         wmu = np.array([wmu * (2 * ell + 1) * legendre(ell)(muobs) for ell in ells])
         jac, kap, muap = (qpar * qper**2)**(-1), self.k_ap(kobs[:, None], muobs, qpar, qper), self.mu_ap(muobs, qpar, qper)[None, :]
-        pkmu = jac * self.get_rsd_pkmu(kap, muap, pars, table, table_now, IR_resummation, damping,
-                                       damping_method=damping_method, use_GTNS=use_GTNS)
+        pkmu = jac * self.get_rsd_pkmu(
+            kap, muap, pars, table, table_now, IR_resummation, damping, damping_method=damping_method, use_GTNS=use_GTNS,
+            pars_b=pars_b, cross_nuisance=cross_nuisance,
+            cross_damping_mode=cross_damping_mode,
+        )
         return np.sum(pkmu * wmu[:, None, :], axis=-1)
 
     def get_eft_pkmu_monomials(self, kev, mu, table, damping_method=None, use_GTNS=None):
@@ -2524,8 +2735,8 @@ class BiasPolynomial:
 
     The redshift-space bispectrum is a polynomial in every bias parameter --
     :meth:`BispectrumCalculator.Z2` is linear in ``(b1, b2, bs)``, ``Z1eft`` is linear in
-    ``(b1, c1, c2)``, the shot-noise term is linear in ``(Bshot, Pshot)`` plus one
-    ``Pshot**2`` -- and the only non-polynomial dependence is the Finger-of-God kernel, which
+    ``(b1, c1, c2)``, the shot-noise term is linear in ``(Bshot, Pshot, Ashot)``
+    -- and the only non-polynomial dependence is the Finger-of-God kernel, which
     involves ``X_FoG`` alone.  Carrying the decomposition explicitly lets the whole
     bias-independent part (the AP transform, the power spectrum interpolations, the ``Z2``
     kernels and the angular quadrature) be evaluated once per cosmology instead of once per
@@ -2797,8 +3008,8 @@ def _normalize_damping_method(damping_method):
         raise ValueError(f"damping_method={damping_method!r} is deprecated; use 'tree+loop+ctr' (GTNS removed)")
     if damping_method == 'all':
         return 'tree+loop+ctr+sn'
-    if damping_method not in ('loop+ctr', 'tree+loop', 'tree+loop+ctr', 'tree+loop+ctr+sn'):
-        raise ValueError(f"damping_method must be None / 'tree+loop+ctr' (default), 'tree+loop' or 'tree+loop+ctr+sn' (alias 'all'), got {damping_method!r}")
+    if damping_method not in ('loop+ctr', 'tree+loop', 'tree+loop+ctr', 'tree+loop+ctr+sn', 'loop'):
+        raise ValueError(f"damping_method must be None / 'tree+loop+ctr' (default), 'tree+loop' or 'tree+loop+ctr+sn' (alias 'all') or 'loop' (only used for debugging), got {damping_method!r}")
     return damping_method
 
 
@@ -2820,6 +3031,29 @@ def _resolve_use_gtns(use_GTNS, damping_method):
 
 
 
+def split_bispectrum_pars(pars, png=False):
+    """Bispectrum nuisance parameters ``(b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG)``, and with *png* also
+    the local-PNG ``(fnl, bphi, bphid)``, from ``[b1, b2, bs, c1, c2, Bshot, Pshot, (Ashot,) (fnl, bphi, bphid,) X_FoG]``:
+
+    - 9 values: with ``Ashot``;
+    - 8 values: legacy, whose constant stochastic term is tied, ``Ashot = Pshot**2``;
+    - 12 / 11 values: the same, with the three PNG parameters before ``X_FoG``.
+
+    Without them the PNG parameters are zero, which reproduces the Gaussian model exactly.
+    """
+    nvalues = len(pars)
+    if nvalues not in (8, 9, 11, 12):
+        raise ValueError(f"expected 8 or 9 bispectrum bias parameters, or 11 or 12 with (fnl, bphi, bphid); got {nvalues}")
+    has_ashot, has_png = nvalues in (9, 12), nvalues in (11, 12)
+    b1, b2, bs, c1, c2, Bshot, Pshot = pars[:7]
+    Ashot = pars[7] if has_ashot else Pshot**2
+    png_pars = tuple(pars[7 + has_ashot:10 + has_ashot]) if has_png else (0., 0., 0.)
+    toret = (b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, pars[-1])
+    if png:
+        return toret, png_pars
+    return toret
+
+
 class BispectrumCalculator:
     def __init__(self, model='EFT'):
         """
@@ -2837,14 +3071,12 @@ class BispectrumCalculator:
         if bias_scheme in ["folps", "pat", "mcdonald","FOLPS","FolpsD","FOLPSD"]:
             if pars is None:
                 pars = [1.0, 0.0, 0.0, 0.01, 0.01, 1, 1, 0]
-            core, png, X_FoG_bk = split_png_pars(pars, 7, 3)
-            (b1, b2, bs2, c1, c2, Bshot, Pshot) = core
+            (b1, b2, bs2, c1, c2, Bshot, Pshot, Ashot, X_FoG_bk), png = split_bispectrum_pars(pars, png=True)
 
         elif bias_scheme in ["Assassi", "classpt","assassi"]:
             if pars is None:
                 raise ValueError("Nuisance parameters must be provided for Assassi/classpt bias scheme.")
-            core, png, X_FoG_bk = split_png_pars(pars, 7, 3)
-            (b1_classPT, b2_classPT, bG2_classPT, c1, c2, Bshot, Pshot) = core
+            (b1_classPT, b2_classPT, bG2_classPT, c1, c2, Bshot, Pshot, Ashot, X_FoG_bk), png = split_bispectrum_pars(pars, png=True)
             b1 = b1_classPT
             b2 = b2_classPT - 4/3 * bG2_classPT
             bs2 = 2 * bG2_classPT
@@ -2852,8 +3084,7 @@ class BispectrumCalculator:
         elif bias_scheme in ["DESI", "priordocument","DR2","priordoc"]:
             if pars is None:
                 raise ValueError("Nuisance parameters must be provided for 'priordoc' bias scheme.")
-            core, png, X_FoG_bk = split_png_pars(pars, 7, 3)
-            (b1_priordoc, b2_priordoc, bK2_priordoc, c1, c2, Bshot, Pshot) = core
+            (b1_priordoc, b2_priordoc, bK2_priordoc, c1, c2, Bshot, Pshot, Ashot, X_FoG_bk), png = split_bispectrum_pars(pars, png=True)
             b1 = b1_priordoc
             b2 = b2_priordoc
             bs2 = 2.* bK2_priordoc
@@ -2861,8 +3092,9 @@ class BispectrumCalculator:
         else:
             raise ValueError("Invalid bias scheme. Choose from 'folps' or 'classpt' or 'priordoc'.")
 
-        # Always returned in the long, PNG-carrying convention, whatever the input length was.
-        return [b1, b2, bs2, c1, c2, Bshot, Pshot, png[0], png[1], png[2], X_FoG_bk]
+        # Always with Ashot, as main returns it; the PNG entries only when they were given.
+        png = list(png) if len(pars) in (11, 12) else []
+        return [b1, b2, bs2, c1, c2, Bshot, Pshot, Ashot, *png, X_FoG_bk]
 
     #GL pairs [[x1,w1],[x2,w2],....
     _tables_cache = {}
@@ -2989,8 +3221,7 @@ class BispectrumCalculator:
                    bpars, qpar, qperp, k_pkl_pklnw, damping = 'lor',interpolation_method= 'cubic',
                    alphak2=None):
 
-        core, (fnl, bphi, bphid), X_FoG_b = split_png_pars(bpars, 7, 3)
-        b1, b2, bs, c1, c2, Bshot, Pshot = core
+        (b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b), (fnl, bphi, bphid) = split_bispectrum_pars(bpars, png=True)
 
         cosphi = np.cos(phi)
         APtransf = self.APtransforms(k1, k2, x12, mu1, cosphi, qpar, qperp)
@@ -3105,14 +3336,17 @@ class BispectrumCalculator:
 
         ## Noise
         # To match eq.3.14 of 2110.10161, one makes (1+Pshot) -> (1+Pshot)/bar-n; Bshot -> Bshot/bar-n
+        # One f mu^2 Pshot, not two: with Pshot = Bshot = 1/nbar (and Ashot = 1/nbar^2) this reduces to the Poisson
+        # contraction Z1^2 P / nbar + 1/nbar^2 (the two velocity placements sum to one f mu_i^2).
+        # Ashot is the constant term A_shot / nbar^2 (Pshot**2 with the legacy 8-parameter vector).
         # The legs carry the PNG bias through Z1eft; the b1 multiplying Bshot does not, Bshot
         # being a free stochastic amplitude degenerate with it.  PNG stochastic terms of their
         # own (a <eps eps_phi> piece going as 1/alpha) are not modelled.
         shot = (
-                  (b1*Bshot + 2.0*Pshot*f1*mu1AP**2) * Z1eft1 * pkIR1
-                + (b1*Bshot + 2.0*Pshot*f2*mu2AP**2) * Z1eft2 * pkIR2
-                + (b1*Bshot + 2.0*Pshot*f3*mu3AP**2) * Z1eft3 * pkIR3
-                + Pshot**2
+                  (b1*Bshot + Pshot*f1*mu1AP**2) * Z1eft1 * pkIR1
+                + (b1*Bshot + Pshot*f2*mu2AP**2) * Z1eft2 * pkIR2
+                + (b1*Bshot + Pshot*f3*mu3AP**2) * Z1eft3 * pkIR3
+                + Ashot
         )
 
         bispectrum = W*(B12 + B23 + B31 + Bprim) + shot
@@ -3224,12 +3458,13 @@ class BispectrumCalculator:
                     + png_prim_ratio(alpha3, alpha1, alpha2) * pkIR3 * pkIR1)
             Bprim = (BiasPolynomial.variable('fnl', 2. * prim) * Z1eft1 * Z1eft2 * Z1eft3)
 
+        # As in :meth:`bispectrum`: one f mu^2 Pshot per leg, and the constant Ashot (Pshot**2 with the legacy vector).
         Bshot, Pshot = BiasPolynomial.variable('Bshot'), BiasPolynomial.variable('Pshot')
         b1 = BiasPolynomial.variable('b1')
-        shot = ((b1 * Bshot + Pshot * (2.0 * f1 * mu1AP**2)) * leg1
-                + (b1 * Bshot + Pshot * (2.0 * f2 * mu2AP**2)) * leg2
-                + (b1 * Bshot + Pshot * (2.0 * f3 * mu3AP**2)) * leg3
-                + Pshot * Pshot)
+        shot = ((b1 * Bshot + Pshot * (f1 * mu1AP**2)) * leg1
+                + (b1 * Bshot + Pshot * (f2 * mu2AP**2)) * leg2
+                + (b1 * Bshot + Pshot * (f3 * mu3AP**2)) * leg3
+                + BiasPolynomial.variable('Ashot', np.ones_like(mu1AP)))
 
         alpha = qpar * qperp**2
         lam = 0.5 * f**2 * ((k1AP * mu1AP)**2 + (k2AP * mu2AP)**2 + (k3AP * mu3AP)**2)
@@ -3266,7 +3501,7 @@ class BispectrumCalculator:
         k2 = k1k2pairs[:, 1][:, None, None, None]
 
         tablesGL = self.tablesGL_f(precision)
-        sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw[0], k_pkl_pklnw[1])
+        sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw[0], k_pkl_pklnw[1], k_pkl_pklnw[2])
 
         phiGL, xGL, muGL = tablesGL
         phi, wphi = phiGL[:, 0], phiGL[:, 1]
@@ -3323,14 +3558,13 @@ class BispectrumCalculator:
         with the bias parameters, returning the tables' trailing axes -- ``(n_multipoles, n_pairs)``
         as built, or whatever a linear map has since contracted them onto.
 
-        *bpars* is ``[b1, b2, bs, c1, c2, Bshot, Pshot, (fnl, bphi, bphid,) X_FoG]`` in the
-        folps convention, the PNG entries optional.
+        *bpars* is ``[b1, b2, bs, c1, c2, Bshot, Pshot, (Ashot,) (fnl, bphi, bphid,) X_FoG]`` in the
+        folps convention, see :func:`split_bispectrum_pars`.
         """
-        # set_bias_scheme returns the folps convention, [b1, b2, bs, c1, c2, Bshot, Pshot,
-        # (fnl, bphi, bphid,) X_FoG]; X_FoG is the one parameter the decomposition does not
-        # absorb, and it enters through the damping correction below instead.
-        names = ('b1', 'b2', 'bs', 'c1', 'c2', 'Bshot', 'Pshot', 'fnl', 'bphi', 'bphid')
-        core, png, X_FoG = split_png_pars(bpars, 7, 3)
+        # X_FoG is the one parameter the decomposition does not absorb, and it enters through the
+        # damping correction below instead.
+        names = ('b1', 'b2', 'bs', 'c1', 'c2', 'Bshot', 'Pshot', 'Ashot', 'fnl', 'bphi', 'bphid')
+        (*core, X_FoG), png = split_bispectrum_pars(bpars, png=True)
         monomial_values = bias_monomial_values(dict(zip(names, list(core) + list(png))), tables['monomials'])
         correction = fog_damping_correction(X_FoG, tables['lambda_nodes'], sigma2v=tables['sigma2v'],
                                             damping=damping)
@@ -3377,7 +3611,7 @@ class BispectrumCalculator:
 
         return pk_out
 
-    def sigmas(self, kT,pklT):
+    def sigmas(self, kT, pklT, pklnwT=None):
 
         k_BAO = 1/104
         kS = 0.4
@@ -3385,18 +3619,17 @@ class BispectrumCalculator:
         sigma2v_  = simpson(pklT, x=kT) / (6 * np.pi**2)
         sigma2v_ *= 1.05  #correction due to k cut
 
-        # pklT_=pklT[kT<=0.4].copy()
-        # kT_=kT[kT<=0.4].copy()
-
-        mask = kT <= 0.4
-        pklT_= np.where(mask, pklT, 0.0)
-        kT_   = np.where(mask, kT, 0.0)
-
-        j0_small = spherical_jn_backend(0, kT_ / k_BAO)
-        j2_small = spherical_jn_backend(2, kT_ / k_BAO)
-        Sigma2_ = 1/(6 * np.pi**2)*simpson(pklT_*(1 - j0_small + 2*j2_small), x=kT_)
-        j2_full = spherical_jn_backend(2, kT / k_BAO)
-        deltaSigma2_ = 1/(2 * np.pi**2)*simpson(pklT*j2_full, x=kT)
+        # IR-resummation scales, computed as for the power spectrum
+        # (NonLinearPowerSpectrumCalculator: no-wiggle spectrum, both integrals on a log grid ending
+        # at kS). The previous version masked k > kS with np.where on the abscissa too, so Simpson
+        # integrated a spurious kS -> 0 step (Sigma2 ~6% low), used the wiggly spectrum, and took
+        # deltaSigma2 over the whole grid. The grid starts at kT[0] rather than the power spectrum's
+        # 1e-6 (no extrapolation of the input; the difference is < 1e-4 of Sigma2).
+        pnwT = pklT if pklnwT is None else pklnwT
+        p = np.geomspace(kT[0], kS, num=100)
+        pnw = interp(p, kT, pnwT)
+        Sigma2_ = 1/(6 * np.pi**2)*simpson(pnw*(1 - spherical_jn_backend(0, p / k_BAO) + 2*spherical_jn_backend(2, p / k_BAO)), x=p)
+        deltaSigma2_ = 1/(2 * np.pi**2)*simpson(pnw*spherical_jn_backend(2, p / k_BAO), x=p)
 
         return sigma2v_, Sigma2_, deltaSigma2_
 
@@ -3525,7 +3758,7 @@ class BispectrumCalculator:
         sigma2v, Sigma2, deltaSigma2 : float
             IR resummation scales
         bpars : array-like
-            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b]
+            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b], or the legacy [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b] (Ashot = Pshot**2)
         qpar, qper : float
             AP parameters
         tablesGL : list
@@ -3620,7 +3853,7 @@ class BispectrumCalculator:
         f : float
             Growth rate
         bpars : array-like
-            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b]
+            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b], or the legacy [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b] (Ashot = Pshot**2)
         k_pkl_pklnw : list
             [k_array, pkl_array, pklnw_array]
         alphak2 : array, default=None
@@ -3673,7 +3906,7 @@ class BispectrumCalculator:
         tablesGL = self.tablesGL_f(precision)
 
         # IR resummation scales
-        sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw[0], k_pkl_pklnw[1])
+        sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw[0], k_pkl_pklnw[1], k_pkl_pklnw[2])
 
         phiGL, xGL, muGL = tablesGL
         phi, wphi = phiGL[:, 0], phiGL[:, 1]
@@ -3870,7 +4103,7 @@ class BispectrumCalculator:
         f : float
             Growth rate
         bpars : array-like
-            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b]
+            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b], or the legacy [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b] (Ashot = Pshot**2)
         qpar, qperp : float
             AP parameters
         k_pkl_pklnw : list
@@ -3904,7 +4137,7 @@ class BispectrumCalculator:
 
         # IR resummation scales
         kT, pklT = k_pkl_pklnw[0], k_pkl_pklnw[1]
-        sigma2v, Sigma2, deltaSigma2 = self.sigmas(kT, pklT)
+        sigma2v, Sigma2, deltaSigma2 = self.sigmas(kT, pklT, k_pkl_pklnw[2])
 
         # GL tables for (phi, mu)
         tablesGL = self.tablesGL2_f(precision)
@@ -4024,14 +4257,12 @@ class BispectrumCalculator_fk:
         if bias_scheme in ["folps", "pat", "mcdonald","FOLPS","FolpsD","FOLPSD"]:
             if pars is None:
                 pars = [1.0, 0.0, 0.0, 0.01, 0.01, 1, 1, 0]
-            core, png, X_FoG_bk = split_png_pars(pars, 7, 3)
-            (b1, b2, bs2, c1, c2, Bshot, Pshot) = core
+            (b1, b2, bs2, c1, c2, Bshot, Pshot, Ashot, X_FoG_bk), png = split_bispectrum_pars(pars, png=True)
 
         elif bias_scheme in ["Assassi", "classpt","assassi"]:
             if pars is None:
                 raise ValueError("Nuisance parameters must be provided for Assassi/classpt bias scheme.")
-            core, png, X_FoG_bk = split_png_pars(pars, 7, 3)
-            (b1_classPT, b2_classPT, bG2_classPT, c1, c2, Bshot, Pshot) = core
+            (b1_classPT, b2_classPT, bG2_classPT, c1, c2, Bshot, Pshot, Ashot, X_FoG_bk), png = split_bispectrum_pars(pars, png=True)
             b1 = b1_classPT
             b2 = b2_classPT - 4/3 * bG2_classPT
             bs2 = 2 * bG2_classPT
@@ -4039,8 +4270,7 @@ class BispectrumCalculator_fk:
         elif bias_scheme in ["DESI", "priordocument","DR2","priordoc"]:
             if pars is None:
                 raise ValueError("Nuisance parameters must be provided for 'priordoc' bias scheme.")
-            core, png, X_FoG_bk = split_png_pars(pars, 7, 3)
-            (b1_priordoc, b2_priordoc, bK2_priordoc, c1, c2, Bshot, Pshot) = core
+            (b1_priordoc, b2_priordoc, bK2_priordoc, c1, c2, Bshot, Pshot, Ashot, X_FoG_bk), png = split_bispectrum_pars(pars, png=True)
             b1 = b1_priordoc
             b2 = b2_priordoc
             bs2 = 2.* bK2_priordoc
@@ -4048,8 +4278,9 @@ class BispectrumCalculator_fk:
         else:
             raise ValueError("Invalid bias scheme. Choose from 'folps' or 'classpt' or 'priordoc'.")
 
-        # Always returned in the long, PNG-carrying convention, whatever the input length was.
-        return [b1, b2, bs2, c1, c2, Bshot, Pshot, png[0], png[1], png[2], X_FoG_bk]
+        # Always with Ashot, as main returns it; the PNG entries only when they were given.
+        png = list(png) if len(pars) in (11, 12) else []
+        return [b1, b2, bs2, c1, c2, Bshot, Pshot, Ashot, *png, X_FoG_bk]
 
     #GL pairs [[x1,w1],[x2,w2],....
     _tables_cache = {}
@@ -4148,9 +4379,13 @@ class BispectrumCalculator_fk:
 
     #     return term1 + term2 + term3 + term4
 
-    def Z2(self, ki, kj, xij, mui, muj, f0, fi, fj, b1, b2, bs, calA=1., calAp=0.,
+    def Z2(self, ki, kj, xij, mui, muj, f0, fi, fj, b1, b2, bs, calA=1., calAp=0., calB=None, calBp=None,
            bfnld=0., alphai=0., alphaj=0., bfnl=0.):
         r"""Second-order kernel, with the two local-PNG bias operators.
+
+        *calB* / *calBp* default to *calA* / *calAp*, the historical A = B behaviour; real MG models
+        generally have calA != calB away from the squeezed limit (arXiv:2012.05077, eq. 2.20-2.22),
+        where the :math:`x_{ij}^2` coefficient of F2 / G2 is governed by calB.
 
         *bfnld* is :math:`b_{\phi\delta} f_\mathrm{NL}`, whose kernel is
         :math:`(\alpha_i + \alpha_j) / 2`; *bfnl* is :math:`b_\phi f_\mathrm{NL}`, entering
@@ -4165,14 +4400,18 @@ class BispectrumCalculator_fk:
 
         term1 = b2 / 2. + bs / 2. * (xij**2 - 1. / 3.) + bfnld * (alphai + alphaj) / 2.
         km = ki * mui + kj * muj
-        fij = (fi + fj) / 2.0  # This should be f(|ki+kj|)
-        term2 = km / 2. * fij * (mui / ki * (b1 + bfnl * alphaj + fj * muj**2)
-                                 + muj / kj * (b1 + bfnl * alphai + fi * mui**2))
-        F2 = 1. / 2. + 3. * calA / 14. + xij / 2. * (ki / kj + kj / ki) + (1. / 2. - 3. * calA / 14.) * xij**2
-        G2 = (3. * calA * (fi + fj) + 3. * calAp) / (14. * f0) + xij / 2. * (fi / f0 * ki / kj + fj / f0 * kj / ki) + ((fi + fj) / (2. * f0) - (3. * calA * (fi + fj) + 3. * calAp) / (14. * f0)) * xij**2
+        if calB is None:
+            calB = calA
+        if calBp is None:
+            calBp = calAp
+        # Each linear velocity carries its own f(k); G2 below is normalized by f0.
+        term2 = km / 2. * (fi * mui / ki * (b1 + bfnl * alphaj + fj * muj**2)
+                           + fj * muj / kj * (b1 + bfnl * alphai + fi * mui**2))
+        F2 = 1. / 2. + 3. * calA / 14. + xij / 2. * (ki / kj + kj / ki) + (1. / 2. - 3. * calB / 14.) * xij**2
+        G2 = (3. * calA * (fi + fj) + 3. * calAp) / (14. * f0) + xij / 2. * (fi / f0 * ki / kj + fj / f0 * kj / ki) + ((fi + fj) / (2. * f0) - (3. * calB * (fi + fj) + 3. * calBp) / (14. * f0)) * xij**2
         term3 = b1 * F2 + bfnl * xij / 2. * (ki / kj * alphai + kj / ki * alphaj)
         mu2 = km**2 / (ki**2 + kj**2 + 2. * ki * kj * xij)
-        term4 = fij * mu2 * G2
+        term4 = f0 * mu2 * G2
 
         return term1 + term2 + term3 + term4
 
@@ -4182,10 +4421,9 @@ class BispectrumCalculator_fk:
 
     def bispectrum(self, k1, k2, x12, mu1, phi, f, sigma2v, Sigma2, deltaSigma2,
                    bpars, qpar, qperp, k_pkl_pklnw_fk, damping = 'lor',interpolation_method= 'cubic',
-                   alphak2=None):
+                   alphak2=None, mg_kernel_fn=None):
 
-        core, (fnl, bphi, bphid), X_FoG_b = split_png_pars(bpars, 7, 3)
-        b1, b2, bs, c1, c2, Bshot, Pshot = core
+        (b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b), (fnl, bphi, bphid) = split_bispectrum_pars(bpars, png=True)
 
         cosphi = np.cos(phi)
         APtransf = self.APtransforms(k1, k2, x12, mu1, cosphi, qpar, qperp)
@@ -4214,6 +4452,23 @@ class BispectrumCalculator_fk:
         else:
             calA = 1
             calAp=0
+
+        # Genuine, non-squeezed (per-triangle) calA/calB: if the caller supplies
+        # mg_kernel_fn(kf, k1, k2) -> (A, Ap, B, Bp) (e.g. a closure around
+        # fkptjax.MG_kernels.A_B_grid), evaluate it at the three AP-transformed legs
+        # this method already computed -- one call per cyclic term (B12/B23/B31), each
+        # with a different leg as the F2/G2 "output" mode kf, matching eq. (2.20)-(2.22)
+        # of arXiv:2012.05077. Falls back to the flat calA/calAp above (and calB=calA,
+        # the historical behaviour) when no callback is given.
+        if mg_kernel_fn is not None:
+            mgA12, mgAp12, mgB12, mgBp12 = mg_kernel_fn(k3AP, k1AP, k2AP)
+            mgA23, mgAp23, mgB23, mgBp23 = mg_kernel_fn(k1AP, k2AP, k3AP)
+            mgA31, mgAp31, mgB31, mgBp31 = mg_kernel_fn(k2AP, k3AP, k1AP)
+        else:
+            mgA12 = mgA23 = mgA31 = calA
+            mgAp12 = mgAp23 = mgAp31 = calAp
+            mgB12 = mgB23 = mgB31 = calA
+            mgBp12 = mgBp23 = mgBp31 = calAp
 
         interp_method = interpolation_method
         pk1   = self.interpolation_b(k1AP, k_, pkl_,   method=interp_method)
@@ -4255,9 +4510,9 @@ class BispectrumCalculator_fk:
         Z1eft3 = Z1_3 - (c1 * mu3AP**2 + c2 * mu3AP**4) * k3AP**2
 
 
-        B12 = (2 * self.Z2(k1AP, k2AP, x12AP, mu1AP, mu2AP, f, f1, f2, b1, b2, bs,calA,calAp, bfnld=bfnld, bfnl=bfnl, alphai=alpha1, alphaj=alpha2) * Z1eft1*pkIR1 * Z1eft2*pkIR2)
-        B23 = (2 * self.Z2(k2AP, k3AP, x23AP, mu2AP, mu3AP, f, f2, f3, b1, b2, bs,calA,calAp, bfnld=bfnld, bfnl=bfnl, alphai=alpha2, alphaj=alpha3) * Z1eft2*pkIR2 * Z1eft3*pkIR3)
-        B31 = (2 * self.Z2(k3AP, k1AP, x31AP, mu3AP, mu1AP, f, f3, f1, b1, b2, bs,calA,calAp, bfnld=bfnld, bfnl=bfnl, alphai=alpha3, alphaj=alpha1) * Z1eft3*pkIR3 * Z1eft1*pkIR1)
+        B12 = (2 * self.Z2(k1AP, k2AP, x12AP, mu1AP, mu2AP, f, f1, f2, b1, b2, bs, mgA12, mgAp12, mgB12, mgBp12, bfnld=bfnld, bfnl=bfnl, alphai=alpha1, alphaj=alpha2) * Z1eft1*pkIR1 * Z1eft2*pkIR2)
+        B23 = (2 * self.Z2(k2AP, k3AP, x23AP, mu2AP, mu3AP, f, f2, f3, b1, b2, bs, mgA23, mgAp23, mgB23, mgBp23, bfnld=bfnld, bfnl=bfnl, alphai=alpha2, alphaj=alpha3) * Z1eft2*pkIR2 * Z1eft3*pkIR3)
+        B31 = (2 * self.Z2(k3AP, k1AP, x31AP, mu3AP, mu1AP, f, f3, f1, b1, b2, bs, mgA31, mgAp31, mgB31, mgBp31, bfnld=bfnld, bfnl=bfnl, alphai=alpha3, alphaj=alpha1) * Z1eft3*pkIR3 * Z1eft1*pkIR1)
         # Primordial bispectrum; see :meth:`BispectrumCalculator.bispectrum`.
         Bprim = 0.
         if png:
@@ -4313,11 +4568,14 @@ class BispectrumCalculator_fk:
 
         ## Noise
         # To match eq.3.14 of 2110.10161, one makes (1+Pshot) -> (1+Pshot)/bar-n; Bshot -> Bshot/bar-n
+        # One f mu^2 Pshot, not two: with Pshot = Bshot = 1/nbar (and Ashot = 1/nbar^2) this reduces to the Poisson
+        # contraction Z1^2 P / nbar + 1/nbar^2 (the two velocity placements sum to one f mu_i^2).
+        # Ashot is the constant term A_shot / nbar^2 (Pshot**2 with the legacy 8-parameter vector).
         shot = (
-                  (b1*Bshot + 2.0*Pshot*f1*mu1AP**2) * Z1eft1 * pkIR1
-                + (b1*Bshot + 2.0*Pshot*f2*mu2AP**2) * Z1eft2 * pkIR2
-                + (b1*Bshot + 2.0*Pshot*f3*mu3AP**2) * Z1eft3 * pkIR3
-                + Pshot**2
+                  (b1*Bshot + Pshot*f1*mu1AP**2) * Z1eft1 * pkIR1
+                + (b1*Bshot + Pshot*f2*mu2AP**2) * Z1eft2 * pkIR2
+                + (b1*Bshot + Pshot*f3*mu3AP**2) * Z1eft3 * pkIR3
+                + Ashot
         )
 
         bispectrum = W*(B12 + B23 + B31 + Bprim) + shot
@@ -4362,7 +4620,7 @@ class BispectrumCalculator_fk:
 
         return pk_out
 
-    def sigmas(self, kT,pklT):
+    def sigmas(self, kT, pklT, pklnwT=None):
 
         k_BAO = 1/104
         kS = 0.4
@@ -4370,18 +4628,17 @@ class BispectrumCalculator_fk:
         sigma2v_  = simpson(pklT, x=kT) / (6 * np.pi**2)
         sigma2v_ *= 1.05  #correction due to k cut
 
-        # pklT_=pklT[kT<=0.4].copy()
-        # kT_=kT[kT<=0.4].copy()
-
-        mask = kT <= 0.4
-        pklT_= np.where(mask, pklT, 0.0)
-        kT_   = np.where(mask, kT, 0.0)
-
-        j0_small = spherical_jn_backend(0, kT_ / k_BAO)
-        j2_small = spherical_jn_backend(2, kT_ / k_BAO)
-        Sigma2_ = 1/(6 * np.pi**2)*simpson(pklT_*(1 - j0_small + 2*j2_small), x=kT_)
-        j2_full = spherical_jn_backend(2, kT / k_BAO)
-        deltaSigma2_ = 1/(2 * np.pi**2)*simpson(pklT*j2_full, x=kT)
+        # IR-resummation scales, computed as for the power spectrum
+        # (NonLinearPowerSpectrumCalculator: no-wiggle spectrum, both integrals on a log grid ending
+        # at kS). The previous version masked k > kS with np.where on the abscissa too, so Simpson
+        # integrated a spurious kS -> 0 step (Sigma2 ~6% low), used the wiggly spectrum, and took
+        # deltaSigma2 over the whole grid. The grid starts at kT[0] rather than the power spectrum's
+        # 1e-6 (no extrapolation of the input; the difference is < 1e-4 of Sigma2).
+        pnwT = pklT if pklnwT is None else pklnwT
+        p = np.geomspace(kT[0], kS, num=100)
+        pnw = interp(p, kT, pnwT)
+        Sigma2_ = 1/(6 * np.pi**2)*simpson(pnw*(1 - spherical_jn_backend(0, p / k_BAO) + 2*spherical_jn_backend(2, p / k_BAO)), x=p)
+        deltaSigma2_ = 1/(2 * np.pi**2)*simpson(pnw*spherical_jn_backend(2, p / k_BAO), x=p)
 
         return sigma2v_, Sigma2_, deltaSigma2_
 
@@ -4510,7 +4767,7 @@ class BispectrumCalculator_fk:
         sigma2v, Sigma2, deltaSigma2 : float
             IR resummation scales
         bpars : array-like
-            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b]
+            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b], or the legacy [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b] (Ashot = Pshot**2)
         qpar, qper : float
             AP parameters
         tablesGL : list
@@ -4596,16 +4853,23 @@ class BispectrumCalculator_fk:
                       k1k2pairs, qpar, qper, precision=[8, 10, 10], damping='lor',
                       m_bin=None, k_thy=None, do_binning=False, multipoles=['B000', 'B202'],
                       renormalize=True, interpolation_method='linear', bias_scheme='folps',do_interp_bk=False,kout=None,
-                      alphak2=None):
+                      alphak2=None, mg_kernel_fn=None):
         """
         Compute Sugiyama bispectrum multipoles for multiple k1k2 pairs.
+
+        mg_kernel_fn : callable, optional
+            ``mg_kernel_fn(kf, k1, k2) -> (A, Ap, B, Bp)``, evaluated by ``bispectrum()``
+            at the genuine (non-squeezed) AP-transformed triangle legs for each of its
+            three cyclic terms. When given, this replaces the flat ``calA``/``calAp``
+            (and the historical ``calB=calA``) read from ``k_pkl_pklnw_fk``'s optional
+            5th/6th rows. See ``bispectrum()``'s own docstring/comments.
 
         Parameters:
         -----------
         f : float
             Growth rate
         bpars : array-like
-            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b]
+            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b], or the legacy [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b] (Ashot = Pshot**2)
         k_pkl_pklnw : list
             [k_array, pkl_array, pklnw_array, fk_array, calA, calAp]
         alphak2 : array, default=None
@@ -4658,7 +4922,7 @@ class BispectrumCalculator_fk:
         tablesGL = self.tablesGL_f(precision)
 
         # IR resummation scales
-        sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw_fk[0], k_pkl_pklnw_fk[1])
+        sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw_fk[0], k_pkl_pklnw_fk[1], k_pkl_pklnw_fk[2])
 
         phiGL, xGL, muGL = tablesGL
         phi, wphi = phiGL[:, 0], phiGL[:, 1]
@@ -4681,6 +4945,7 @@ class BispectrumCalculator_fk:
             damping=damping,
             interpolation_method=interpolation_method,
             alphak2=alphak2,
+            mg_kernel_fn=mg_kernel_fn,
         )
 
         # Normalization factors for each multipole
@@ -4757,7 +5022,8 @@ class BispectrumCalculator_fk:
         damping = 'lor',
         interpolation_method='linear',
         multipoles=['B0', 'B2', 'B4'],
-        alphak2=None
+        alphak2=None,
+        mg_kernel_fn=None,
     ):
         """
         Computation of Scoccimarro B0, B2, B4
@@ -4798,9 +5064,10 @@ class BispectrumCalculator_fk:
             qpar,
             qperp,
             k_pkl_pklnw_fk,
-            damping = 'lor',
+            damping = damping,
             interpolation_method = interpolation_method,
             alphak2=alphak2,
+            mg_kernel_fn=mg_kernel_fn,
         )   # (N, Nμ, Nφ)
 
         # --- φ integration ---
@@ -4840,7 +5107,7 @@ class BispectrumCalculator_fk:
                          k_pkl_pklnw_fk, precision=[10, 10], damping='lor',
                          interpolation_method='linear', m_bin=None, k_thy=None,
                          do_binning=False, multipoles=['B0', 'B2', 'B4'], bias_scheme='folps',
-                         alphak2=None):
+                         alphak2=None, mg_kernel_fn=None):
         """
         Compute Scoccimarro bispectrum multipoles for multiple k1k2k3 triplets.
 
@@ -4853,7 +5120,7 @@ class BispectrumCalculator_fk:
         f : float
             Growth rate
         bpars : array-like
-            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b]
+            Bias parameters [b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG_b], or the legacy [b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG_b] (Ashot = Pshot**2)
         qpar, qperp : float
             AP parameters
         k_pkl_pklnw_fk : list
@@ -4884,7 +5151,7 @@ class BispectrumCalculator_fk:
 
         # IR resummation scales
         kT, pklT = k_pkl_pklnw_fk[0], k_pkl_pklnw_fk[1]
-        sigma2v, Sigma2, deltaSigma2 = self.sigmas(kT, pklT)
+        sigma2v, Sigma2, deltaSigma2 = self.sigmas(kT, pklT, k_pkl_pklnw_fk[2])
 
         # GL tables for (phi, mu)
         tablesGL = self.tablesGL2_f(precision)
@@ -4904,7 +5171,7 @@ class BispectrumCalculator_fk:
                         triplet, f, sigma2v, Sigma2, deltaSigma2, bpars, qpar, qperp,
                         tablesGL, k_pkl_pklnw_fk, damping=damping,
                         interpolation_method=interpolation_method,
-                        multipoles=multipoles, alphak2=alphak2
+                        multipoles=multipoles, alphak2=alphak2, mg_kernel_fn=mg_kernel_fn
                     )
 
                 vm = jax.vmap(_single)
@@ -4954,7 +5221,7 @@ class BispectrumCalculator_fk:
         B0, B2, B4, x = self.Scoccimarro_B024(
             k1k2k3triplets, f, sigma2v, Sigma2, deltaSigma2, bpars, qpar, qperp,
             tablesGL, k_pkl_pklnw_fk, damping, interpolation_method,
-            multipoles=multipoles, alphak2=alphak2
+            multipoles=multipoles, alphak2=alphak2, mg_kernel_fn=mg_kernel_fn
         )
 
         # Optional internal binning
