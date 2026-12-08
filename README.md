@@ -145,13 +145,11 @@ Main notebooks:
 
 ## Developers
 
-- [Hernan E. Noriega](mailto:henoriega@icf.unam.mx)
-- [Alejandro Aviles](mailto:avilescervantes@gmail.com)
-
-Arnaud de Mattia: support with JAX-related development
-
-Prakhar Bansal: integration with desilike.
-
+- Hernan E. Noriega
+- Alejandro Aviles
+- Arnaud de Mattia
+- Prakhar Bansal
+  
 ## References
 
 FOLPS theory: [https://arxiv.org/abs/2007.06508](https://arxiv.org/abs/2007.06508), [https://arxiv.org/abs/2106.13771](https://arxiv.org/abs/2106.13771)  
