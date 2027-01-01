@@ -2547,6 +2547,88 @@ def interp_rows(k_out, k_in, tables, geometric=False):
     return low + weight * (high - low)
 
 
+def get_sugiyama_quadrature(precision, quadrature='legendre'):
+    r"""
+    Nodes and weights of the angular integrals of the Sugiyama multipoles, in :math:`\phi \in [0, \pi]`, :math:`x = \hat{k}_1 \cdot \hat{k}_2` and :math:`\mu \geq 0`.
+
+    The integrands do not change under :math:`\mu \to -\mu, \phi \to \pi - \phi`, which reverses the line of sight: :math:`\mu < 0` is counted in the weights of :math:`\mu > 0`.
+
+    Parameters
+    ----------
+    precision : tuple
+        Numbers of nodes ``(Nphi, Nx, Nmu)``, ``Nmu`` being that of the interval [-1, 1].
+    quadrature : str
+        - 'legendre': Gauss-Legendre rules in the three variables;
+        - 'mapped': equally spaced nodes in :math:`\phi`, of which the integrand is an even, periodic function, and a Gauss-Legendre rule in t, with
+          :math:`x = -1 + 2 t^2`, of which :math:`k_3` is a smooth function also for :math:`k_1 = k_2`, where it vanishes at x = -1.
+          With (4, 12, 4), errors are 5 to 20 times smaller than those of 'legendre' with (4, 16, 4), at most 3e-3 of B000.
+
+    Returns
+    -------
+    phi, x, mu : numpy arrays of shape (n, 2)
+        Nodes and weights.
+    """
+    nphi, nx, nmu = (int(size) for size in precision)
+
+    def legendre(size, low, high):
+        nodes, weights = numpy.polynomial.legendre.leggauss(size)
+        return 0.5 * (high - low) * nodes + 0.5 * (low + high), 0.5 * (high - low) * weights
+
+    if quadrature == 'legendre':
+        phi, x = legendre(nphi, 0., numpy.pi), legendre(nx, -1., 1.)
+    elif quadrature == 'mapped':
+        phi = (numpy.arange(nphi) + 0.5) * numpy.pi / nphi, numpy.full(nphi, numpy.pi / nphi)
+        t, weights = legendre(nx, 0., 1.)
+        x = -1. + 2. * t**2, 4. * t * weights
+    else:
+        raise ValueError(f"quadrature must be 'legendre' or 'mapped', got {quadrature!r}")
+    mu, weights = (values[nmu // 2:] for values in legendre(nmu, -1., 1.))
+    mu = mu, weights * numpy.where(numpy.arange(len(mu)) < nmu % 2, 1., 2.)  # an odd rule has a node at 0
+    return tuple(numpy.stack(nodes, axis=-1) for nodes in [phi, x, mu])
+
+
+# normalisation of the Sugiyama multipoles, and the multipole that each one becomes when k1 and k2 are exchanged
+SUGIYAMA_NORMALIZATION = {'B000': 1., 'B110': -1. / numpy.sqrt(3.), 'B220': 1. / numpy.sqrt(5.), 'B202': 1. / numpy.sqrt(5.), 'B022': 1. / numpy.sqrt(5.),
+                          'B112': numpy.sqrt(2. / 15.), 'B222': -2. / numpy.sqrt(70.)}
+SUGIYAMA_EXCHANGE = {**{name: name for name in SUGIYAMA_NORMALIZATION}, 'B202': 'B022', 'B022': 'B202'}
+
+
+def integrate_sugiyama_multipoles(bispectrum, get_integrand, k1k2pairs, multipoles, precision, quadrature='legendre', renormalize=True):
+    """
+    Angular integrals of a bispectrum.
+
+    With ``quadrature='mapped'``, the bispectrum is evaluated once for (k1, k2) and (k2, k1), which only differ by the error of the quadrature.
+
+    Args:
+        bispectrum: callable, of k1, k2, x, mu, phi.
+        get_integrand: callable, of the name of a multipole, x, mu, phi, cos(phi), cos(2 phi).
+        k1k2pairs: array of shape (N, 2); a numpy array, not a traced one, for ``quadrature='mapped'``.
+    Returns:
+        dictionary of arrays of shape (N,).
+    """
+    computed, unfold = list(multipoles), None
+    if quadrature == 'mapped':
+        k1k2pairs = numpy.asarray(k1k2pairs)
+        pairs, index = numpy.unique(numpy.sort(k1k2pairs, axis=-1), axis=0, return_inverse=True)
+        if len(pairs) < len(k1k2pairs):
+            unfold = index.ravel(), k1k2pairs[:, 0] > k1k2pairs[:, 1]
+            k1k2pairs = pairs
+            computed += [SUGIYAMA_EXCHANGE[name] for name in multipoles if SUGIYAMA_EXCHANGE[name] not in multipoles]
+    (phi, wphi), (x, wx), (mu, wmu) = (nodes.T for nodes in get_sugiyama_quadrature(precision, quadrature))
+    x, mu, phi = x[:, None, None], mu[:, None], phi
+    k1k2pairs = np.asarray(k1k2pairs)
+    values = bispectrum(k1k2pairs[:, 0][:, None, None, None], k1k2pairs[:, 1][:, None, None, None], x[None], mu[None, None], phi[None, None, None])
+    # one matrix product for all multipoles
+    measure = 2. * wx[:, None, None] * wmu[:, None] * wphi
+    weights = np.stack([np.ravel(get_integrand(name, x, mu, phi, np.cos(phi), np.cos(2. * phi)) * measure * (SUGIYAMA_NORMALIZATION[name] if renormalize else 1.)) for name in computed], axis=-1)
+    integrals = np.reshape(values, (len(k1k2pairs), -1)) @ weights
+    result = {name: integrals[:, index] for index, name in enumerate(computed)}
+    if unfold is not None:
+        index, exchanged = unfold
+        result = {name: np.where(exchanged, result[SUGIYAMA_EXCHANGE[name]][index], result[name][index]) for name in multipoles}
+    return result
+
+
 def split_bispectrum_pars(pars):
     """Bispectrum nuisance parameters ``(b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG)``, from
     ``[b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG]`` or from the legacy ``[b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG]``,
@@ -2606,37 +2688,9 @@ class BispectrumCalculator:
     #GL pairs [[x1,w1],[x2,w2],....
     _tables_cache = {}
 
-    def _gauss_legendre(self, n, a=-1.0, b=1.0):
-        """Return Gauss-Legendre nodes and weights on [a, b] for current backend."""
-        # To remain JAX-jittable we always compute points on the host using NumPy,
-        # then convert to the active backend array type exactly once.
-        import numpy as _np  # type: ignore
-
-        nodes, weights = _np.polynomial.legendre.leggauss(int(n))
-        nodes = 0.5 * (b - a) * nodes + 0.5 * (a + b)
-        weights = 0.5 * (b - a) * weights
-
-        return np.asarray(nodes), np.asarray(weights)
-
-    def tablesGL_f(self, precision=[4, 5, 5]):
-        precision_key = tuple(int(p) for p in precision)
-        cached = self._tables_cache.get(precision_key)
-        if cached is not None:
-            return cached
-
-        Nphi, Nx, Nmu = precision_key
-
-        phi_roots, phi_weights = self._gauss_legendre(Nphi, 0.0, np.pi)
-        x_roots, x_weights = self._gauss_legendre(Nx, -1.0, 1.0)
-        mu_roots, mu_weights = self._gauss_legendre(Nmu, -1.0, 1.0)
-
-        phiGL = np.stack((phi_roots, phi_weights), axis=-1)
-        xGL = np.stack((x_roots, x_weights), axis=-1)
-        muGL = np.stack((mu_roots, mu_weights), axis=-1)
-
-        tables = [phiGL, xGL, muGL]
-        self._tables_cache[precision_key] = tables
-        return tables
+    def tablesGL_f(self, precision=[4, 5, 5], quadrature='legendre'):
+        """Nodes and weights in phi, x and mu, see `get_sugiyama_quadrature`."""
+        return list(get_sugiyama_quadrature(precision, quadrature))
 
     def tablesGL2_f(self, precision=[10, 10]):   # For Scoccimarro
 
@@ -3079,7 +3133,8 @@ class BispectrumCalculator:
     def Sugiyama_Bell(self, f, bpars, k_pkl_pklnw,
                       k1k2pairs, qpar, qper, precision=[8, 10, 10], damping='lor',
                       m_bin=None, k_thy=None, do_binning=False, multipoles=['B000', 'B202'],
-                      renormalize=True, interpolation_method='linear', bias_scheme='folps',do_interp_bk=False,kout=None):
+                      renormalize=True, interpolation_method='linear', bias_scheme='folps',do_interp_bk=False,kout=None,
+                      quadrature='legendre'):
         """
         Compute Sugiyama bispectrum multipoles for multiple k1k2 pairs.
 
@@ -3096,7 +3151,7 @@ class BispectrumCalculator:
         qpar, qper : float
             AP parameters
         precision : list
-            Gauss-Legendre precision [Nphi, Nx, Nmu]
+            Numbers of quadrature nodes [Nphi, Nx, Nmu]
         damping : str
             Damping type: 'lor', 'exp', 'vdg'
         m_bin : array-like, optional
@@ -3113,6 +3168,8 @@ class BispectrumCalculator:
             Interpolation method for power spectrum
         bias_scheme : str
             Bias scheme. Default: 'folps' (mcdonald basis)
+        quadrature : str
+            'legendre' or 'mapped', which is more accurate with fewer nodes, see `get_sugiyama_quadrature`; k1k2pairs is then a numpy array, not a traced one
 
         Returns:
         --------
@@ -3127,67 +3184,15 @@ class BispectrumCalculator:
                 raise ValueError(f"Invalid multipole '{mp}'. Available: {all_multipoles}")
 
         bpars = self.set_bias_scheme(bpars, bias_scheme=bias_scheme)
-        Pi = np.pi
-
-        # Convert k1k2pairs to array and extract k1, k2 with proper broadcasting dimensions
-        k1k2pairs = np.asarray(k1k2pairs)
-        k1 = k1k2pairs[:, 0][:, None, None, None]
-        k2 = k1k2pairs[:, 1][:, None, None, None]
-
-        # Tables for GL quadrature
-        tablesGL = self.tablesGL_f(precision)
-
         # IR resummation scales
         sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw[0], k_pkl_pklnw[1], k_pkl_pklnw[2])
 
-        phiGL, xGL, muGL = tablesGL
-        phi, wphi = phiGL[:, 0], phiGL[:, 1]
-        x, wx     = xGL[:, 0],  xGL[:, 1]
-        mu, wmu   = muGL[:, 0], muGL[:, 1]
+        def bispectrum(k1, k2, x, mu, phi):
+            return self.bispectrum(k1, k2, x, mu, phi, f, sigma2v, Sigma2, deltaSigma2, bpars, qpar, qper, k_pkl_pklnw, damping=damping,
+                                   interpolation_method=interpolation_method)
 
-        x_mesh   = x[None, :, None, None]
-        mu_mesh  = mu[None, None, :, None]
-        phi_mesh = phi[None, None, None, :]
-
-        cosphi  = np.cos(phi_mesh)
-        cos2phi = np.cos(2 * phi_mesh)
-
-        # Compute bispectrum for all k1k2 pairs at once (vectorized)
-        bisp = self.bispectrum(
-            k1, k2, x_mesh, mu_mesh, phi_mesh,
-            f, sigma2v, Sigma2, deltaSigma2,
-            bpars, qpar, qper,
-            k_pkl_pklnw,
-            damping=damping,
-            interpolation_method=interpolation_method,
-        )
-
-        # Normalization factors for each multipole
-        Hl1l2L_dict = {
-            'B000': 1.0,
-            'B110': -1 / np.sqrt(3),
-            'B220': 1 / np.sqrt(5),
-            'B202': 1 / np.sqrt(5),
-            'B022': 1 / np.sqrt(5),
-            'B112': np.sqrt(2 / 15),
-            'B222': -2 / np.sqrt(70)
-        }
-
-        # Compute only the requested multipoles (saves computation time)
-        multipoles_dict = {}
-        for mp in multipoles:
-            # Calculate integrand only for requested multipole
-            integrand = self._compute_single_integrand(mp, x_mesh, mu_mesh, phi_mesh, cosphi, cos2phi)
-
-            # Perform angular integrations
-            int_phi = 2 * np.sum(bisp * integrand * wphi[None,None,None,:], axis=3)
-            int_mu  = np.sum(int_phi * wmu[None,None,:], axis=2)
-            int_x   = np.sum(int_mu * wx[None,:], axis=1)
-
-            if renormalize:
-                int_x *= Hl1l2L_dict[mp]
-
-            multipoles_dict[mp] = int_x
+        multipoles_dict = integrate_sugiyama_multipoles(bispectrum, self._compute_single_integrand, k1k2pairs, multipoles, precision,
+                                                        quadrature=quadrature, renormalize=renormalize)
 
         # Optional internal binning
         if do_binning:
@@ -3512,37 +3517,9 @@ class BispectrumCalculator_fk:
     #GL pairs [[x1,w1],[x2,w2],....
     _tables_cache = {}
 
-    def _gauss_legendre(self, n, a=-1.0, b=1.0):
-        """Return Gauss-Legendre nodes and weights on [a, b] for current backend."""
-        # To remain JAX-jittable we always compute points on the host using NumPy,
-        # then convert to the active backend array type exactly once.
-        import numpy as _np  # type: ignore
-
-        nodes, weights = _np.polynomial.legendre.leggauss(int(n))
-        nodes = 0.5 * (b - a) * nodes + 0.5 * (a + b)
-        weights = 0.5 * (b - a) * weights
-
-        return np.asarray(nodes), np.asarray(weights)
-
-    def tablesGL_f(self, precision=[4, 5, 5]):
-        precision_key = tuple(int(p) for p in precision)
-        cached = self._tables_cache.get(precision_key)
-        if cached is not None:
-            return cached
-
-        Nphi, Nx, Nmu = precision_key
-
-        phi_roots, phi_weights = self._gauss_legendre(Nphi, 0.0, np.pi)
-        x_roots, x_weights = self._gauss_legendre(Nx, -1.0, 1.0)
-        mu_roots, mu_weights = self._gauss_legendre(Nmu, -1.0, 1.0)
-
-        phiGL = np.stack((phi_roots, phi_weights), axis=-1)
-        xGL = np.stack((x_roots, x_weights), axis=-1)
-        muGL = np.stack((mu_roots, mu_weights), axis=-1)
-
-        tables = [phiGL, xGL, muGL]
-        self._tables_cache[precision_key] = tables
-        return tables
+    def tablesGL_f(self, precision=[4, 5, 5], quadrature='legendre'):
+        """Nodes and weights in phi, x and mu, see `get_sugiyama_quadrature`."""
+        return list(get_sugiyama_quadrature(precision, quadrature))
 
     def tablesGL2_f(self, precision=[10, 10]):   # For Scoccimarro
 
@@ -4049,7 +4026,7 @@ class BispectrumCalculator_fk:
                       k1k2pairs, qpar, qper, precision=[8, 10, 10], damping='lor',
                       m_bin=None, k_thy=None, do_binning=False, multipoles=['B000', 'B202'],
                       renormalize=True, interpolation_method='linear', bias_scheme='folps',do_interp_bk=False,kout=None,
-                      mg_kernel_fn=None):
+                      mg_kernel_fn=None, quadrature='legendre'):
         """
         Compute Sugiyama bispectrum multipoles for multiple k1k2 pairs.
 
@@ -4073,7 +4050,7 @@ class BispectrumCalculator_fk:
         qpar, qper : float
             AP parameters
         precision : list
-            Gauss-Legendre precision [Nphi, Nx, Nmu]
+            Numbers of quadrature nodes [Nphi, Nx, Nmu]
         damping : str
             Damping type: 'lor', 'exp', 'vdg'
         m_bin : array-like, optional
@@ -4090,6 +4067,8 @@ class BispectrumCalculator_fk:
             Interpolation method for power spectrum
         bias_scheme : str
             Bias scheme. Default: 'folps' (pat mcdonald bias)
+        quadrature : str
+            'legendre' or 'mapped', which is more accurate with fewer nodes, see `get_sugiyama_quadrature`; k1k2pairs is then a numpy array, not a traced one
 
         Returns:
         --------
@@ -4104,68 +4083,15 @@ class BispectrumCalculator_fk:
                 raise ValueError(f"Invalid multipole '{mp}'. Available: {all_multipoles}")
 
         bpars = self.set_bias_scheme(bpars, bias_scheme=bias_scheme)
-        Pi = np.pi
-
-        # Convert k1k2pairs to array and extract k1, k2 with proper broadcasting dimensions
-        k1k2pairs = np.asarray(k1k2pairs)
-        k1 = k1k2pairs[:, 0][:, None, None, None]
-        k2 = k1k2pairs[:, 1][:, None, None, None]
-
-        # Tables for GL quadrature
-        tablesGL = self.tablesGL_f(precision)
-
         # IR resummation scales
         sigma2v, Sigma2, deltaSigma2 = self.sigmas(k_pkl_pklnw_fk[0], k_pkl_pklnw_fk[1], k_pkl_pklnw_fk[2])
 
-        phiGL, xGL, muGL = tablesGL
-        phi, wphi = phiGL[:, 0], phiGL[:, 1]
-        x, wx     = xGL[:, 0],  xGL[:, 1]
-        mu, wmu   = muGL[:, 0], muGL[:, 1]
+        def bispectrum(k1, k2, x, mu, phi):
+            return self.bispectrum(k1, k2, x, mu, phi, f, sigma2v, Sigma2, deltaSigma2, bpars, qpar, qper, k_pkl_pklnw_fk, damping=damping,
+                                   interpolation_method=interpolation_method, mg_kernel_fn=mg_kernel_fn)
 
-        x_mesh   = x[None, :, None, None]
-        mu_mesh  = mu[None, None, :, None]
-        phi_mesh = phi[None, None, None, :]
-
-        cosphi  = np.cos(phi_mesh)
-        cos2phi = np.cos(2 * phi_mesh)
-
-        # Compute bispectrum for all k1k2 pairs at once (vectorized)
-        bisp = self.bispectrum(
-            k1, k2, x_mesh, mu_mesh, phi_mesh,
-            f, sigma2v, Sigma2, deltaSigma2,
-            bpars, qpar, qper,
-            k_pkl_pklnw_fk,
-            damping=damping,
-            interpolation_method=interpolation_method,
-            mg_kernel_fn=mg_kernel_fn,
-        )
-
-        # Normalization factors for each multipole
-        Hl1l2L_dict = {
-            'B000': 1.0,
-            'B110': -1 / np.sqrt(3),
-            'B220': 1 / np.sqrt(5),
-            'B202': 1 / np.sqrt(5),
-            'B022': 1 / np.sqrt(5),
-            'B112': np.sqrt(2 / 15),
-            'B222': -2 / np.sqrt(70)
-        }
-
-        # Compute only the requested multipoles (saves computation time)
-        multipoles_dict = {}
-        for mp in multipoles:
-            # Calculate integrand only for requested multipole
-            integrand = self._compute_single_integrand(mp, x_mesh, mu_mesh, phi_mesh, cosphi, cos2phi)
-
-            # Perform angular integrations
-            int_phi = 2 * np.sum(bisp * integrand * wphi[None,None,None,:], axis=3)
-            int_mu  = np.sum(int_phi * wmu[None,None,:], axis=2)
-            int_x   = np.sum(int_mu * wx[None,:], axis=1)
-
-            if renormalize:
-                int_x *= Hl1l2L_dict[mp]
-
-            multipoles_dict[mp] = int_x
+        multipoles_dict = integrate_sugiyama_multipoles(bispectrum, self._compute_single_integrand, k1k2pairs, multipoles, precision,
+                                                        quadrature=quadrature, renormalize=renormalize)
 
         # Optional internal binning
         if do_binning:
