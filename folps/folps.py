@@ -6,8 +6,10 @@
 # ============================================================================================ #
 
 import os
+from functools import lru_cache
 from typing import NamedTuple
 
+import numpy
 import scipy
 from scipy import special
 from scipy import integrate
@@ -515,6 +517,99 @@ def get_cm(kmin, kmax, N, b_nu, inputpkT):
     return c_m
 
 
+def get_nu(nfftlog, b_nu, kmin=1e-7, kmax=100.):
+    """nu_n = -eta_n / 2, n = 0, ..., N, for the exponents eta_n of `get_cm`."""
+    return -0.5 * (b_nu + 2j * numpy.pi / numpy.log(kmax / kmin) * (numpy.arange(nfftlog + 1) - nfftlog / 2) * (nfftlog - 1) / nfftlog)
+
+
+# P22-type integrals, without the double sum over the FFTLog exponents
+#
+# The linear power spectra are sums of powers of k, sum_n c_n k^(eta_n), n = 0, ..., N (see `get_cm`). With nu_n = -eta_n / 2, P22-type integrals are
+#
+#     P(K) = K^3 sum_{n, m} c_n M(nu_n, nu_m) c'_m K^(eta_n + eta_m).                                                         (1)
+#
+# All functions M of `MatrixCalculator` are `Imatrix` times a rational function, hence can be written with the same functions phi_a, g and h:
+#
+#     M(nu1, nu2) = g(nu1) g(nu2) h(nu1 + nu2) sum_{a, b} phi_a(nu1) C_ab phi_b(nu2),                                         (2)
+#     g(nu) = Gamma(3/2 - nu) / Gamma(nu),   h(nu) = Gamma(nu - 3/2) / Gamma(3 - nu),   phi_a(nu) = nu^a / (nu (1 + nu) (1 - 2 nu)),
+#
+# where C is a small matrix of real numbers, and a = 0, ..., 5. In (1), h and the power of K depend on n + m only: the double sum is a convolution,
+# which is a product in Fourier space,
+#
+#     P(K) = sum_j projection(K, x_j) sum_{a, b} F_a(x_j) C_ab F'_b(x_j),   F_a(x) = sum_n c_n g(nu_n) phi_a(nu_n) exp(i (n - N / 2) x).   (3)
+#
+# x is ln(k), up to a factor. The 2N + 1 points x_j = 2 pi j / (2N + 1) are enough for (3) to be exact, since n + m takes 2N + 1 values.
+# F_a(x) is real, since c_{N-n} and nu_{N-n} are the complex conjugates of c_n and nu_n.
+
+
+@lru_cache(maxsize=None)
+def get_m22_functions(nfftlog, b_nu, use_TNS_model=False):
+    """Functions of eq. (2): phi_a(nu_n), of shape (N + 1, number of functions), g(nu_n), and h(nu_n + nu_m), at n + m = 0, ..., 2N."""
+    nu = get_nu(nfftlog, b_nu)
+    nu_sum = numpy.linspace(2. * nu[0], 2. * nu[-1], 2 * nfftlog + 1)
+    g = special.gamma(1.5 - nu) / special.gamma(nu)
+    h = special.gamma(nu_sum - 1.5) / special.gamma(3. - nu_sum)
+    nfunctions = 6
+    if use_TNS_model:  # some matrices are also divided by (nu1 + nu2 - 3) (nu1 + nu2 - 4)
+        h, nfunctions = h / ((nu_sum - 3.) * (nu_sum - 4.)), 8
+    phi = nu[:, None]**numpy.arange(nfunctions) / (nu * (1. + nu) * (1. - 2. * nu))[:, None]
+    # replace phi_a by linear combinations, with real coefficients, that are orthonormal: this avoids cancellations between large numbers in eq. (3)
+    triangular = numpy.linalg.qr(numpy.concatenate([phi.real, phi.imag]))[1]
+    return phi @ numpy.linalg.inv(triangular), g, h
+
+
+def decompose_m22(matrices, b_nu, use_TNS_model=False, tolerance=1e-7):
+    """Matrices C of eq. (2), for *matrices* M(nu_n, nu_m) of shape (number of matrices, N + 1, N + 1)."""
+    nfftlog = matrices.shape[-1] - 1
+    phi, g, h = get_m22_functions(nfftlog, b_nu, use_TNS_model)
+    n = numpy.arange(nfftlog + 1)
+    rational = numpy.asarray(matrices) / (g[:, None] * g * h[n[:, None] + n])
+    inverse = numpy.linalg.pinv(phi)
+    coefficients = (inverse @ rational @ inverse.T).real
+    difference = abs(phi @ coefficients @ phi.T - rational)
+    if numpy.any(difference.max(axis=(1, 2)) > tolerance * abs(rational).max(axis=(1, 2))):
+        raise ValueError('some of the M22 matrices do not have the form of eq. (2)')
+    return coefficients
+
+
+@lru_cache(maxsize=None)
+def get_m22_transform(nfftlog, b_nu, use_TNS_model=False):
+    """g(nu_n) phi_a(nu_n) exp(i (n - N / 2) x_j) of eq. (3), of shape (number of functions, 2N + 1, N + 1)."""
+    phi, g, _ = get_m22_functions(nfftlog, b_nu, use_TNS_model)
+    x = 2. * numpy.pi * numpy.arange(2 * nfftlog + 1) / (2 * nfftlog + 1)
+    return (g[:, None] * phi).T[:, None, :] * numpy.exp(1j * x[:, None] * (numpy.arange(nfftlog + 1) - nfftlog / 2))
+
+
+@lru_cache(maxsize=None)
+def get_m22_projection(k, nfftlog, b_nu, use_TNS_model=False):
+    """projection(K, x_j) of eq. (3), of shape (number of k, 2N + 1); *k* is a tuple."""
+    nu = get_nu(nfftlog, b_nu)
+    eta_sum = numpy.linspace(-4. * nu[0], -4. * nu[-1], 2 * nfftlog + 1)
+    _, _, h = get_m22_functions(nfftlog, b_nu, use_TNS_model)
+    x = 2. * numpy.pi * numpy.arange(2 * nfftlog + 1) / (2 * nfftlog + 1)
+    # from x_j to n + m, with an inverse Fourier transform, then sum over n + m
+    inverse_transform = numpy.exp(-1j * (numpy.arange(2 * nfftlog + 1)[:, None] - nfftlog) * x) / (2 * nfftlog + 1)
+    return ((numpy.array(k)[:, None]**(3. + eta_sum) * h) @ inverse_transform).real
+
+
+@lru_cache(maxsize=None)
+def get_m13_projection(k, nfftlog, b_nu):
+    """K^(3 + eta_n), of shape (number of k, N + 1); *k* is a tuple."""
+    return numpy.array(k)[:, None]**(3. - 2. * get_nu(nfftlog, b_nu))
+
+
+def sum_fftlog(terms, cms):
+    """
+    sum_n terms_{..., n} c_n, for each of the coefficients *cms*.
+
+    Elements n and N - n are complex conjugates, for *terms* as for the coefficients: only n >= N / 2 are computed.
+    """
+    middle = terms.shape[-1] // 2
+    terms = terms[..., middle:] * numpy.where(numpy.arange(middle + 1) == 0, 1., 2.)
+    cms = np.stack(cms)[:, middle:]
+    return np.tensordot(cms.real, terms.real, axes=(-1, -1)) - np.tensordot(cms.imag, terms.imag, axes=(-1, -1))
+
+
 # In[6]:
 
 
@@ -844,12 +939,21 @@ class MatrixCalculator:
         }
         if self.filename is not None:
             np.save(self.filename, matrices)
+        matrices['M22coefficients'] = self.calculate_m22_coefficients(M22matrices)  # fast to compute, hence not saved
         return matrices
+
+    def calculate_m22_coefficients(self, M22matrices):
+        """Matrices C of eq. (2), see `decompose_m22`."""
+        nbias = 13 if self.A_full else 9  # number of matrices of M22bias, the last ones
+        return numpy.concatenate([decompose_m22(M22matrices[:-nbias], self.b_nu, self.use_TNS_model),
+                                  decompose_m22(M22matrices[-nbias:], 15.1 * self.b_nu, self.use_TNS_model)])
 
     def get_mmatrices(self):
         if self.filename and os.path.exists(self.filename):
             print(f"Loading matrices from {self.filename}")
-            return np.load(self.filename, allow_pickle=True).item()
+            matrices = np.load(self.filename, allow_pickle=True).item()
+            matrices['M22coefficients'] = self.calculate_m22_coefficients(matrices['M22matrices'])
+            return matrices
 
         else:
             print(
@@ -887,30 +991,17 @@ class NonLinearPowerSpectrumCalculator:
         self.kminout = 0.001
         self.kmaxout = 0.5
         self.nk = 120
-        # Construct kTout with the system NumPy to ensure these are plain numpy arrays / python scalars
-        try:
-            import numpy as _np_native
-        except Exception:
-            # Fallback: use backend numpy
-            _np_native = np
-        kTout_native = _np_native.geomspace(self.kminout, self.kmaxout, self.nk)
-        #_np_native.exp(_np_native.linspace(_np_native.log(self.kminout), _np_native.log(self.kmaxout), self.nk))
-        # Convert to the selected backend (jax.numpy or numpy)
-        try:
-            self.kTout = np.asarray(kTout_native)
-        except Exception:
-            # As a last resort, keep the native numpy array
-            self.kTout = kTout_native
+        # a numpy array, also with the JAX backend: the matrices that project on it are built once, with numpy
+        self.kTout = numpy.geomspace(self.kminout, self.kmaxout, self.nk)
 
         #FFTLog
         self.kmin = 10**(-7)
         self.kmax = 100.
         self.b_nu = -0.1   # Not yet tested for other values
 
-        self.M22matrices = self.mmatrices.get('M22matrices')
+        self.M22coefficients = self.mmatrices.get('M22coefficients')
         self.M13vectors = self.mmatrices.get('M13vectors')
         self.nfftlog = self.M13vectors.shape[-1] - 1
-
 
     def _get_f0(self, cosmo=None, k=None):
         """
@@ -1065,20 +1156,13 @@ class NonLinearPowerSpectrumCalculator:
             self.cmTf_b = get_cm(self.kmin, self.kmax, self.nfftlog, self.bnu_b, self.inputpkTf)
             self.cmTf_b_NW = get_cm(self.kmin, self.kmax, self.nfftlog, self.bnu_b, self.inputpkTf_NW)
 
-        #FFTlog: etaT = bias_nu + i*eta_m
-        jj = np.arange(self.nfftlog + 1)
-        ietam = (2*np.pi*1j/np.log(self.kmax/self.kmin)) * (jj - self.nfftlog/2) *(self.nfftlog-1) / self.nfftlog
-        etamT = self.b_nu + ietam
-        etamT_b = self.bnu_b + ietam
         self.K = self.kTout
-        self.precvec = self.K[:, None]**(etamT)
-        self.precvec_b = self.K[:, None]**(etamT_b)
 
 
     def P22type(self, inputpkT, inputpkTf, inputpkTff, cmT, cmTf, cmTff, cmT_b, cmTf_b):
-
-        if self.M22matrices is None:
-            raise ValueError("M22matrices not provided in mmatrices.")
+        """P22-type integrals, computed with eq. (3) of the comment above `get_m22_functions`."""
+        if self.M22coefficients is None:
+            raise ValueError("M22coefficients not provided in mmatrices.")
 
         if A_full_status:
             (M22_dd, M22_dt_fp, M22_tt_fpfp, M22_tt_fkmpfp,
@@ -1089,62 +1173,81 @@ class NonLinearPowerSpectrumCalculator:
              MPb1b2, MPb1bs2, MPb22, MPb2bs2, MPb2s2, MPb2t, MPbs2t,
              MB1_21, MB1_22,
              MtAfp_11_b2, MtAfp_11_bs2,
-             MtAfkmpfp_12_b2, MtAfkmpfp_12_bs2) = self.M22matrices
+             MtAfkmpfp_12_b2, MtAfkmpfp_12_bs2) = self.M22coefficients
         else:
             (M22_dd, M22_dt_fp, M22_tt_fpfp, M22_tt_fkmpfp,
              MtAfp_11, MtAfkmpfp_12, MtAfkmpfp_22,
              MtAfpfp_22, MtAfkmpfpfp_23, MtAfkmpfpfp_33,
              MB1_11, MC1_11, MB2_11, MC2_11, MD2_21, MD3_21, MD2_22, MD3_22, MD4_22,
              MPb1b2, MPb1bs2, MPb22, MPb2bs2, MPb2s2, MPb2t, MPbs2t,
-             MB1_21, MB1_22) = self.M22matrices
+             MB1_21, MB1_22) = self.M22coefficients
 
-        vec = cmT * self.precvec
-        vecf = cmTf * self.precvec
-        vecff = cmTff * self.precvec
+        # F_a(x_j), for each of the coefficients
+        transform = get_m22_transform(self.nfftlog, self.b_nu, use_TNS_model_status)
+        vec, vecf, vecff = sum_fftlog(transform, [cmT, cmTf, cmTff])
+        transform_b = get_m22_transform(self.nfftlog, self.bnu_b, use_TNS_model_status)
+        vec_b, vecf_b = sum_fftlog(transform_b, [cmT_b, cmTf_b])
 
-        vec_b = cmT_b * self.precvec_b
-        vecf_b = cmTf_b * self.precvec_b
+        def product(left, matrix, right):
+            """sum_{a, b} F_a(x_j) C_ab F'_b(x_j)"""
+            return np.sum(left * (matrix @ right), axis=0)
+
+        # First, all terms as functions of x_j
 
         # Ploop
-        P22dd = self.K**3 * np.sum(vec @ M22_dd * vec, axis=-1).real
-        P22dt = 2*self.K**3 * np.sum(vecf @ M22_dt_fp * vec, axis=-1).real
-        P22tt = self.K**3 * (np.sum(vecff @ M22_tt_fpfp * vec, axis=-1) + np.sum(vecf @ M22_tt_fkmpfp * vecf, axis=-1)).real
+        P22dd = product(vec, M22_dd, vec)
+        P22dt = 2 * product(vecf, M22_dt_fp, vec)
+        P22tt = product(vecff, M22_tt_fpfp, vec) + product(vecf, M22_tt_fkmpfp, vecf)
 
         # Bias
-        Pb1b2 = self.K**3 * np.sum(vec_b @ MPb1b2 * vec_b, axis=-1).real
-        Pb1bs2 = self.K**3 * np.sum(vec_b @ MPb1bs2 * vec_b, axis=-1).real
-        Pb22 = self.K**3 * np.sum(vec_b @ MPb22 * vec_b, axis=-1).real
-        Pb2bs2 = self.K**3 * np.sum(vec_b @ MPb2bs2 * vec_b, axis=-1).real
-        Pb2s2 = self.K**3 * np.sum(vec_b @ MPb2s2 * vec_b, axis=-1).real
-        Pb2t = self.K**3 * np.sum(vecf_b @ MPb2t * vec_b, axis=-1).real
-        Pbs2t = self.K**3 * np.sum(vecf_b @ MPbs2t * vec_b, axis=-1).real
+        Pb1b2 = product(vec_b, MPb1b2, vec_b)
+        Pb1bs2 = product(vec_b, MPb1bs2, vec_b)
+        Pb22 = product(vec_b, MPb22, vec_b)
+        Pb2bs2 = product(vec_b, MPb2bs2, vec_b)
+        Pb2s2 = product(vec_b, MPb2s2, vec_b)
+        Pb2t = product(vecf_b, MPb2t, vec_b)
+        Pbs2t = product(vecf_b, MPbs2t, vec_b)
 
         # A-TNS
-        I1udd_1b = self.K**3 * np.sum(vecf @ MtAfp_11 * vec, axis=-1).real
-        I2uud_1b = self.K**3 * np.sum(vecf @ MtAfkmpfp_12 * vecf, axis=-1).real
-        I3uuu_3b = self.K**3 * np.sum(vecff @ MtAfkmpfpfp_33 * vecf, axis=-1).real
-        I2uud_2b = self.K**3 * (np.sum(vecf @ MtAfkmpfp_22 * vecf, axis=-1) + np.sum(vecff @ MtAfpfp_22 * vec, axis=-1)).real
-        I3uuu_2b = self.K**3 * np.sum(vecff @ MtAfkmpfpfp_23 * vecf, axis=-1).real
+        I1udd_1b = product(vecf, MtAfp_11, vec)
+        I2uud_1b = product(vecf, MtAfkmpfp_12, vecf)
+        I3uuu_3b = product(vecff, MtAfkmpfpfp_33, vecf)
+        I2uud_2b = product(vecf, MtAfkmpfp_22, vecf) + product(vecff, MtAfpfp_22, vec)
+        I3uuu_2b = product(vecff, MtAfkmpfpfp_23, vecf)
 
         # D-RSD
         if use_TNS_model_status:
-            I2uudd_1D = self.K**3 * (np.sum(vecf @ MB1_11 * vecf, axis=-1)).real
-            I2uudd_2D = self.K**3 * (np.sum(vecf @ MB2_11 * vecf, axis=-1)).real
+            I2uudd_1D = product(vecf, MB1_11, vecf)
+            I2uudd_2D = product(vecf, MB2_11, vecf)
         else:
-            I2uudd_1D = self.K**3 * (np.sum(vecf @ MB1_11 * vecf, axis=-1) + np.sum(vec @ MC1_11 * vecff, axis=-1)).real
-            I2uudd_2D = self.K**3 * (np.sum(vecf @ MB2_11 * vecf, axis=-1) + np.sum(vec @ MC2_11 * vecff, axis=-1)).real
+            I2uudd_1D = product(vecf, MB1_11, vecf) + product(vec, MC1_11, vecff)
+            I2uudd_2D = product(vecf, MB2_11, vecf) + product(vec, MC2_11, vecff)
 
-        ##I2uudd_1D = self.K**3 * (np.sum(vecf @ MB1_11 * vecf, axis=-1) + np.sum(vec @ MC1_11 * vecff, axis=-1)).real
-        ##I2uudd_2D = self.K**3 * (np.sum(vecf @ MB2_11 * vecf, axis=-1) + np.sum(vec @ MC2_11 * vecff, axis=-1)).real
-        I3uuud_2D = self.K**3 * np.sum(vecf @ MD2_21 * vecff, axis=-1).real
-        I3uuud_3D = self.K**3 * np.sum(vecf @ MD3_21 * vecff, axis=-1).real
-        I4uuuu_2D = self.K**3 * np.sum(vecff @ MD2_22 * vecff, axis=-1).real
-        I4uuuu_3D = self.K**3 * np.sum(vecff @ MD3_22 * vecff, axis=-1).real
-        I4uuuu_4D = self.K**3 * np.sum(vecff @ MD4_22 * vecff, axis=-1).real
+        I3uuud_2D = product(vecf, MD2_21, vecff)
+        I3uuud_3D = product(vecf, MD3_21, vecff)
+        I4uuuu_2D = product(vecff, MD2_22, vecff)
+        I4uuuu_3D = product(vecff, MD3_22, vecff)
+        I4uuuu_4D = product(vecff, MD4_22, vecff)
 
         #new
-        I3uuud_1_B = self.K**3 * np.sum(vecf_b @ MB1_21 * vec_b, axis=1).real
-        I4uuuu_1_B = self.K**3 * np.sum(vecf_b @ MB1_22 * vecf_b, axis=1).real
+        I3uuud_1_B = product(vecf_b, MB1_21, vec_b)
+        I4uuuu_1_B = product(vecf_b, MB1_22, vecf_b)
+
+        # Then, all terms as functions of K
+        k = tuple(self.K.tolist())
+        projection = get_m22_projection(k, self.nfftlog, self.b_nu, use_TNS_model_status)
+        projection_b = get_m22_projection(k, self.nfftlog, self.bnu_b, use_TNS_model_status)
+
+        def project(projection, terms):
+            """P(K) for all *terms* at once, which is faster than one by one."""
+            return np.stack(terms) @ projection.T
+
+        (P22dd, P22dt, P22tt, I1udd_1b, I2uud_1b, I3uuu_3b, I2uud_2b, I3uuu_2b,
+         I2uudd_1D, I2uudd_2D, I3uuud_2D, I3uuud_3D, I4uuuu_2D, I4uuuu_3D, I4uuuu_4D) = project(projection, [
+             P22dd, P22dt, P22tt, I1udd_1b, I2uud_1b, I3uuu_3b, I2uud_2b, I3uuu_2b,
+             I2uudd_1D, I2uudd_2D, I3uuud_2D, I3uuud_3D, I4uuuu_2D, I4uuuu_3D, I4uuuu_4D])
+        (Pb1b2, Pb1bs2, Pb22, Pb2bs2, Pb2s2, Pb2t, Pbs2t, I3uuud_1_B, I4uuuu_1_B) = project(projection_b, [
+             Pb1b2, Pb1bs2, Pb22, Pb2bs2, Pb2s2, Pb2t, Pbs2t, I3uuud_1_B, I4uuuu_1_B])
 
         common_values = (
                         P22dd, P22dt, P22tt, Pb1b2, Pb1bs2, Pb22, Pb2bs2, Pb2s2,
@@ -1156,14 +1259,16 @@ class NonLinearPowerSpectrumCalculator:
 
         if A_full_status:
 
-            I1udd_1b_b2 = self.K**3 * np.sum(vecf_b @ MtAfp_11_b2 * vec_b, axis=-1).real
-            I2uud_1b_b2 = self.K**3 * np.sum(vecf_b @ MtAfkmpfp_12_b2 * vecf_b, axis=-1).real
-            I2uud_2b_b2 = self.K**3 * np.sum(vecf @ MtAfkmpfp_22_b2 * vecf, axis=-1).real
+            I1udd_1b_b2 = product(vecf_b, MtAfp_11_b2, vec_b)
+            I2uud_1b_b2 = product(vecf_b, MtAfkmpfp_12_b2, vecf_b)
+            I2uud_2b_b2 = product(vecf, MtAfkmpfp_22_b2, vecf)
 
-            I1udd_1b_bs2 = self.K**3 * np.sum(vecf_b @ MtAfp_11_bs2 * vec_b, axis = -1).real
-            I2uud_1b_bs2 = self.K**3 * np.sum(vecf_b @ MtAfkmpfp_12_bs2 * vecf_b, axis = -1).real
-            I2uud_2b_bs2 = self.K**3 * np.sum(vecf @ MtAfkmpfp_22_bs2 * vecf, axis = -1).real
+            I1udd_1b_bs2 = product(vecf_b, MtAfp_11_bs2, vec_b)
+            I2uud_1b_bs2 = product(vecf_b, MtAfkmpfp_12_bs2, vecf_b)
+            I2uud_2b_bs2 = product(vecf, MtAfkmpfp_22_bs2, vecf)
 
+            I1udd_1b_b2, I2uud_1b_b2, I1udd_1b_bs2, I2uud_1b_bs2 = project(projection_b, [I1udd_1b_b2, I2uud_1b_b2, I1udd_1b_bs2, I2uud_1b_bs2])
+            I2uud_2b_b2, I2uud_2b_bs2 = project(projection, [I2uud_2b_b2, I2uud_2b_bs2])
 
             extra_values = (
                             I1udd_1b_b2, I2uud_1b_b2, I2uud_2b_b2,
@@ -1187,27 +1292,27 @@ class NonLinearPowerSpectrumCalculator:
         sigma2v = 1/(6 * np.pi**2) * simpson(inputpkTf[1], x=inputpkTf[0])
         sigma2w = 1/(6 * np.pi**2) * simpson(inputpkTff[1], x=inputpkTff[0])
 
-        vec = cmT * self.precvec
-        vecf = cmTf * self.precvec
-        vecff = cmTff * self.precvec
-        vecfM13dt_fk = vecf @ M13_dt_fk
-
-        vec_b = cmT_b * self.precvec_b
-        vecf_b = cmTf_b * self.precvec_b
+        k = tuple(self.K.tolist())
+        projection = get_m13_projection(k, self.nfftlog, self.b_nu)
+        projection_b = get_m13_projection(k, self.nfftlog, self.bnu_b)
+        # sum_n c_n M_n K^(3 + eta_n)
+        dd, dt_fk, dt_fp, tt_fk = sum_fftlog(projection, [cmT * M13_dd, cmT * M13_dt_fk, cmTf * M13_dt_fk, cmT * M13_tt_fk])
+        a11_fk, a11_fp, a12_fkfp, a12_fpfp = sum_fftlog(projection, [cmT * Mafk_11, cmTf * Mafp_11, cmTf * Mafkfp_12, cmTff * Mafpfp_12])
+        a33_fkfkfp, a33_fkfpfp = sum_fftlog(projection, [cmTf * Mafkfkfp_33, cmTff * Mafkfpfp_33])
 
         # Ploop
-        P13dd = self.K**3 * (vec @ M13_dd).real - 61/105 * self.K**2 * sigma2psi
+        P13dd = dd - 61/105 * self.K**2 * sigma2psi
         #print('P13dd=', P13dd)
-        P13dt = 0.5 * self.K**3 * (self.Fkoverf0[:, None] * vec @ M13_dt_fk + vecfM13dt_fk).real - (23/21*sigma2psi * self.Fkoverf0 + 2/21*sigma2v) * self.K**2
-        P13tt = self.K**3 * (self.Fkoverf0 * (self.Fkoverf0[:, None] * vec @ M13_tt_fk + vecfM13dt_fk)).real - (169/105*sigma2psi * self.Fkoverf0 + 4/21 * sigma2v) * self.Fkoverf0 * self.K**2
+        P13dt = 0.5 * (self.Fkoverf0 * dt_fk + dt_fp) - (23/21*sigma2psi * self.Fkoverf0 + 2/21*sigma2v) * self.K**2
+        P13tt = self.Fkoverf0 * (self.Fkoverf0 * tt_fk + dt_fp) - (169/105*sigma2psi * self.Fkoverf0 + 4/21 * sigma2v) * self.Fkoverf0 * self.K**2
 
         # Bias
-        sigma23 = self.K**3 * (vec_b @ Msigma23).real
+        sigma23, = sum_fftlog(projection_b, [cmT_b * Msigma23])
 
         # A-TNS
-        I1udd_1a = self.K**3 * (self.Fkoverf0[:, None] * vec @ Mafk_11 + vecf @ Mafp_11).real + (92/35*sigma2psi * self.Fkoverf0 - 18/7*sigma2v)*self.K**2
-        I2uud_1a = self.K**3 * (self.Fkoverf0[:, None] * vecf @ Mafkfp_12 + vecff @ Mafpfp_12).real - (38/35*self.Fkoverf0 *sigma2v + 2/7*sigma2w)*self.K**2
-        I3uuu_3a = self.K**3 * self.Fkoverf0 * (self.Fkoverf0[:, None] * vecf @ Mafkfkfp_33 + vecff @ Mafkfpfp_33).real - (16/35*self.Fkoverf0*sigma2v + 6/7*sigma2w)*self.Fkoverf0*self.K**2
+        I1udd_1a = self.Fkoverf0 * a11_fk + a11_fp + (92/35*sigma2psi * self.Fkoverf0 - 18/7*sigma2v)*self.K**2
+        I2uud_1a = self.Fkoverf0 * a12_fkfp + a12_fpfp - (38/35*self.Fkoverf0 *sigma2v + 2/7*sigma2w)*self.K**2
+        I3uuu_3a = self.Fkoverf0 * (self.Fkoverf0 * a33_fkfkfp + a33_fkfpfp) - (16/35*self.Fkoverf0*sigma2v + 6/7*sigma2w)*self.Fkoverf0*self.K**2
 
         return (P13dd, P13dt, P13tt, sigma23, I1udd_1a, I2uud_1a, I3uuu_3a)
 
