@@ -2524,6 +2524,29 @@ else:
 
 
 
+def interp_rows(k_out, k_in, tables, geometric=False):
+    """Linear interpolation of each row of *tables* (n_tables, n_k), tabulated at the increasing *k_in*, at *k_out*, as np.interp:
+    constant beyond the end points. One bracket ``k_in[index - 1] <= k_out < k_in[index]`` per point of *k_out* serves every row.
+
+    With *geometric*, *k_in* is ``geomspace(k_in[0], k_in[-1], n_k)``, as the k of
+    :meth:`NonLinearPowerSpectrumCalculator.get_linear`: the bracket is read off log(k_out), then moved by at most one cell
+    to undo rounding, instead of a binary search, which on the bispectrum's angular mesh is a loop over the whole mesh.
+    """
+    nk = k_in.shape[0]
+    if geometric:
+        log_k0 = np.log(k_in[0])
+        dlog = (np.log(k_in[-1]) - log_k0) / (nk - 1)
+        guess = np.floor((np.log(k_out) - log_k0) / dlog)
+        index = np.clip(np.where(np.isfinite(guess), guess, -1.).astype(int) + 1, 1, nk - 1)
+        index = np.clip(index + (k_out >= k_in[index]).astype(int) - (k_out < k_in[index - 1]).astype(int), 1, nk - 1)
+    else:
+        index = np.clip(np.searchsorted(k_in, k_out, side='right'), 1, nk - 1)
+    k_low, k_high = k_in[index - 1], k_in[index]
+    weight = np.clip((k_out - k_low) / (k_high - k_low), 0., 1.)
+    low, high = tables[:, index - 1], tables[:, index]
+    return low + weight * (high - low)
+
+
 def split_bispectrum_pars(pars):
     """Bispectrum nuisance parameters ``(b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG)``, from
     ``[b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG]`` or from the legacy ``[b1, b2, bs, c1, c2, Bshot, Pshot, X_FoG]``,
@@ -2691,12 +2714,20 @@ class BispectrumCalculator:
         pklnw_ = k_pkl_pklnw[2]
 
         interp_method = interpolation_method
-        pk1   = self.interpolation_b(k1AP, k_, pkl_,   method=interp_method)
-        pk1nw = self.interpolation_b(k1AP, k_, pklnw_, method=interp_method)
-        pk2   = self.interpolation_b(k2AP, k_, pkl_,   method=interp_method)
-        pk2nw = self.interpolation_b(k2AP, k_, pklnw_, method=interp_method)
-        pk3   = self.interpolation_b(k3AP, k_, pkl_,   method=interp_method)
-        pk3nw = self.interpolation_b(k3AP, k_, pklnw_, method=interp_method)
+        if interp_method in ('linear', 'linear_geometric'):
+            # 'linear_geometric': the same, k_ being geometric (see interp_rows)
+            tables = np.stack([pkl_, pklnw_])
+            geometric = interp_method == 'linear_geometric'
+            pk1, pk1nw = interp_rows(k1AP, k_, tables, geometric=geometric)
+            pk2, pk2nw = interp_rows(k2AP, k_, tables, geometric=geometric)
+            pk3, pk3nw = interp_rows(k3AP, k_, tables, geometric=geometric)
+        else:
+            pk1   = self.interpolation_b(k1AP, k_, pkl_,   method=interp_method)
+            pk1nw = self.interpolation_b(k1AP, k_, pklnw_, method=interp_method)
+            pk2   = self.interpolation_b(k2AP, k_, pkl_,   method=interp_method)
+            pk2nw = self.interpolation_b(k2AP, k_, pklnw_, method=interp_method)
+            pk3   = self.interpolation_b(k3AP, k_, pkl_,   method=interp_method)
+            pk3nw = self.interpolation_b(k3AP, k_, pklnw_, method=interp_method)
 
         e1IR = (1 + f*mu1AP**2 *(2 + f))*Sigma2 + (f*mu1AP)**2 * (mu1AP**2 - 1)* deltaSigma2
         e2IR = (1 + f*mu2AP**2 *(2 + f))*Sigma2 + (f*mu2AP)**2 * (mu2AP**2 - 1)* deltaSigma2
@@ -3650,16 +3681,23 @@ class BispectrumCalculator_fk:
             mgBp12 = mgBp23 = mgBp31 = calAp
 
         interp_method = interpolation_method
-        pk1   = self.interpolation_b(k1AP, k_, pkl_,   method=interp_method)
-        pk1nw = self.interpolation_b(k1AP, k_, pklnw_, method=interp_method)
-        pk2   = self.interpolation_b(k2AP, k_, pkl_,   method=interp_method)
-        pk2nw = self.interpolation_b(k2AP, k_, pklnw_, method=interp_method)
-        pk3   = self.interpolation_b(k3AP, k_, pkl_,   method=interp_method)
-        pk3nw = self.interpolation_b(k3AP, k_, pklnw_, method=interp_method)
-
-        f1 = self.interpolation_b(k1AP, k_, fk_, method=interp_method)
-        f2 = self.interpolation_b(k2AP, k_, fk_, method=interp_method)
-        f3 = self.interpolation_b(k3AP, k_, fk_, method=interp_method)
+        if interp_method in ('linear', 'linear_geometric'):
+            # 'linear_geometric': the same, k_ being geometric (see interp_rows)
+            tables = np.stack([pkl_, pklnw_, fk_])
+            geometric = interp_method == 'linear_geometric'
+            pk1, pk1nw, f1 = interp_rows(k1AP, k_, tables, geometric=geometric)
+            pk2, pk2nw, f2 = interp_rows(k2AP, k_, tables, geometric=geometric)
+            pk3, pk3nw, f3 = interp_rows(k3AP, k_, tables, geometric=geometric)
+        else:
+            pk1   = self.interpolation_b(k1AP, k_, pkl_,   method=interp_method)
+            pk1nw = self.interpolation_b(k1AP, k_, pklnw_, method=interp_method)
+            pk2   = self.interpolation_b(k2AP, k_, pkl_,   method=interp_method)
+            pk2nw = self.interpolation_b(k2AP, k_, pklnw_, method=interp_method)
+            pk3   = self.interpolation_b(k3AP, k_, pkl_,   method=interp_method)
+            pk3nw = self.interpolation_b(k3AP, k_, pklnw_, method=interp_method)
+            f1 = self.interpolation_b(k1AP, k_, fk_, method=interp_method)
+            f2 = self.interpolation_b(k2AP, k_, fk_, method=interp_method)
+            f3 = self.interpolation_b(k3AP, k_, fk_, method=interp_method)
 
         e1IR = (1 + f1*mu1AP**2 *(2 + f1))*Sigma2 + (f1*mu1AP)**2 * (mu1AP**2 - 1)* deltaSigma2
         e2IR = (1 + f2*mu2AP**2 *(2 + f2))*Sigma2 + (f2*mu2AP)**2 * (mu2AP**2 - 1)* deltaSigma2
